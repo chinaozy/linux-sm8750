@@ -211,6 +211,18 @@ enum qcom_battmgr_variant {
 #define PD_VBAT_STOP_UV			5100000
 /* oplus_wired_pd_config_work() waits up to 15 s, checking at 1 s intervals. */
 #define PD_POLL_MS			1000
+/*
+ * A SUPERVOOC adapter resets by cutting VBUS: when the VOOC session ends from
+ * a raised output (re-handshake, tail handoff, release) it drops its output
+ * to about 0.2 V for 1.15 s and comes back at 5 V (charger tests of 11-14:
+ * 7 of 7 resets, 1.149-1.160 s without VBUS). The PMIC takes that for a
+ * detach and USB_ONLINE reads 0, though nothing was unplugged. Stock keeps
+ * the charger online through it (oplus_chg_vooc.c vooc_online_keep) and
+ * declares it gone only when the recheck 3 s later finds no source
+ * (check_charger_out_work). Report the same to user space, where logind
+ * suspends a closed lid as soon as no supply is online.
+ */
+#define SERIAL_RESET_MS			3000
 #define PD_CONFIG_TIMEOUT_MS		15000
 #define PD_SHUTDOWN_WAIT_MS		100
 
@@ -538,6 +550,10 @@ struct qcom_battmgr {
 	 */
 	struct work_struct otg_work;
 	bool otg_request;
+	/* The source has spoken SUPERVOOC since it was attached. */
+	bool serial_attached;
+	/* jiffies | 1 when USB_ONLINE first read 0 after that; 0 while online. */
+	unsigned long serial_offline_at;
 	bool otg_vbus;
 
 	/* Both charging policies are serialized by @charge_lock. */
@@ -1536,6 +1552,44 @@ out:
 	return ret;
 }
 
+/* Whether a USB_ONLINE of 0 is still inside a SUPERVOOC reset (see SERIAL_RESET_MS). */
+static bool qcom_battmgr_serial_reset(struct qcom_battmgr *b)
+{
+	unsigned long since;
+
+	if (!READ_ONCE(b->serial_attached) || READ_ONCE(b->otg_request))
+		return false;
+	since = READ_ONCE(b->serial_offline_at);
+	if (!since) {
+		cmpxchg(&b->serial_offline_at, 0, jiffies | 1);
+		since = READ_ONCE(b->serial_offline_at);
+	}
+	return time_before(jiffies, since + msecs_to_jiffies(SERIAL_RESET_MS));
+}
+
+/*
+ * The charge worker, USB_ONLINE read as 0: return the time left of a
+ * SUPERVOOC reset, 0 when there is none. A reset that outlasts the window
+ * was a removal, which user space learns now.
+ */
+static unsigned int qcom_battmgr_serial_reset_left(struct qcom_battmgr *b)
+{
+	unsigned long end;
+
+	if (!READ_ONCE(b->serial_attached))
+		return 0;
+	if (qcom_battmgr_serial_reset(b)) {
+		end = READ_ONCE(b->serial_offline_at) + msecs_to_jiffies(SERIAL_RESET_MS);
+		return jiffies_to_msecs(end - jiffies) + 1;
+	}
+	WRITE_ONCE(b->serial_attached, false);
+	WRITE_ONCE(b->serial_offline_at, 0);
+	if (!READ_ONCE(b->otg_request))
+		dev_info(b->dev, "SUPERVOOC source gone: no VBUS within %u ms\n", SERIAL_RESET_MS);
+	power_supply_changed(b->usb_psy);
+	return 0;
+}
+
 static ssize_t charge_contract_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct qcom_battmgr *b = power_supply_get_drvdata(to_power_supply(dev));
@@ -1546,6 +1600,9 @@ static ssize_t charge_contract_show(struct device *dev, struct device_attribute 
 			 b->pd_state == PD_ACTIVE && !b->qc_contract ? PD_FIXED_MV : 0,
 			 b->pd_state == PD_ACTIVE ? b->pd_input_limit_ua : 0);
 
+	len += sysfs_emit_at(buf, len, "serial_attached=%d serial_offline_ms=%lld ",
+			     READ_ONCE(b->serial_attached), READ_ONCE(b->serial_offline_at) ?
+			     (long long)jiffies_to_msecs(jiffies - READ_ONCE(b->serial_offline_at)) : -1LL);
 	len += sysfs_emit_at(buf, len, "qc_mv=%u serial_probe=%d detected_type=%u serial_source=%d serial_icl_vote=%d serial_buck_suspended=%d buck_tail=%d fixed_exit=%s ",
 			     b->pd_state == PD_ACTIVE && b->qc_contract ? PD_FIXED_MV : 0,
 			     b->serial_probe, b->charge_detected_type, !!(b->retry_evidence & ERHAI_SERIAL),
@@ -2216,6 +2273,15 @@ read_source:
 		qcom_battmgr_pps_stop(battmgr, false, "USB_ONLINE-read-failed");
 		return PD_POLL_MS;
 	}
+	if (online) {
+		unsigned long since = xchg(&battmgr->serial_offline_at, 0);
+
+		if (since && READ_ONCE(battmgr->serial_attached))
+			dev_info(battmgr->dev, "SUPERVOOC reset: VBUS back after %u ms, USB kept online\n",
+				 jiffies_to_msecs(jiffies - since));
+	}
+	if (READ_ONCE(battmgr->otg_request))
+		WRITE_ONCE(battmgr->serial_attached, false);
 	if (online && (!battmgr->buck_online || detached) &&
 	    !READ_ONCE(battmgr->otg_request)) {
 		set_bit(PD_EVENT_CHARGE_REAPPLY, &battmgr->pd_events);
@@ -2257,6 +2323,8 @@ read_source:
 				battmgr->retry_evidence |= ERHAI_SERIAL;
 		}
 		serial_source = !detached && (battmgr->retry_evidence & ERHAI_SERIAL);
+		if (online && serial_source && !READ_ONCE(battmgr->otg_request))
+			WRITE_ONCE(battmgr->serial_attached, true);
 		battmgr->buck_online = online && !READ_ONCE(battmgr->otg_request);
 		qcom_battmgr_charge_wake_locked(battmgr,
 			!(inhibit_applied && READ_ONCE(battmgr->inhibit_charge)) &&
@@ -2320,8 +2388,13 @@ read_source:
 		battmgr->pd_state = PD_IDLE;
 		battmgr->pd_logged = false;
 		set_bit(PD_EVENT_CAPS, &battmgr->pd_events);
-		if (!online)
-			return keep_tail ? PD_POLL_MS : 0;
+		if (!online) {
+			unsigned int left = qcom_battmgr_serial_reset_left(battmgr);
+
+			if (keep_tail)
+				return left ? min(left, (unsigned int)PD_POLL_MS) : PD_POLL_MS;
+			return left;
+		}
 	}
 
 	if (inhibit_applied && READ_ONCE(battmgr->inhibit_charge))
@@ -3261,6 +3334,10 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = battmgr->usb.online;
+		/* A SUPERVOOC reset is not an unplug (SERIAL_RESET_MS) */
+		if (!val->intval && (battmgr->quirks & QCOM_BATTMGR_QUIRK_OPLUS_PD) &&
+		    qcom_battmgr_serial_reset(battmgr))
+			val->intval = 1;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = battmgr->usb.voltage_now;
