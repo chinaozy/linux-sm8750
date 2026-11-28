@@ -2021,6 +2021,13 @@
 
 		/* Baud index 0x11 (3.2 Mbaud) in every stock gngbtnv20 NVM. */
 		max-speed = <3200000>;
+
+		/*
+		 * The controller reports board ID 0, so btqca would load the
+		 * generic gngbtnv20.bin. The b2e NVM carries this board's RF
+		 * settings; with the generic one the radio barely receives.
+		 */
+		firmware-name = "gngbtnv20.b2e";
 	};
 };
 
