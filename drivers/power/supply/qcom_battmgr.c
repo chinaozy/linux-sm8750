@@ -4765,15 +4765,18 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot create charging interface\n");
 
-	if (battmgr->quirks & QCOM_BATTMGR_QUIRK_OPLUS_PD) {
-		ret = devm_device_init_wakeup(dev);
-		if (ret)
-			return ret;
-	} else {
-		device_set_wakeup_capable(dev, true);
+	if (battmgr->variant == QCOM_BATTMGR_SM8350 ||
+	    battmgr->variant == QCOM_BATTMGR_SM8550) {
+		if (battmgr->quirks & QCOM_BATTMGR_QUIRK_OPLUS_PD) {
+			ret = devm_device_init_wakeup(dev);
+			if (ret)
+				return ret;
+		} else {
+			device_set_wakeup_capable(dev, true);
+		}
+		pmic_glink_client_set_wakeup_filter(battmgr->client,
+						    qcom_battmgr_is_charger_notification);
 	}
-	pmic_glink_client_set_wakeup_filter(battmgr->client,
-					    qcom_battmgr_is_charger_notification);
 
 	pmic_glink_client_register(battmgr->client);
 
