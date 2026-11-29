@@ -126,6 +126,7 @@ struct pmic_glink_altmode_port {
 	u8 hpd_state;
 	u8 hpd_irq;
 	u8 mux_ctrl;
+	bool hpd_connected;
 	unsigned int orientation_epoch;
 };
 
@@ -487,8 +488,9 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 			conn_status = connector_status_disconnected;
 
 		drm_aux_hpd_bridge_notify(&alt_port->bridge->dev, conn_status);
+		alt_port->hpd_connected = conn_status == connector_status_connected;
 	} else if (ret) {
-		goto out_ack;
+		/* Still report HPD low below: the port has left DisplayPort */
 	} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_TUNNELING) {
 		if (alt_port->svid == USB_TYPEC_TBT_SID)
 			pmic_glink_altmode_enable_tbt(altmode, alt_port);
@@ -502,6 +504,12 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 		dev_err(altmode->dev, "Got unknown mux_ctrl: %u on port %u, forcing safe mode\n",
 			alt_port->mux_ctrl, alt_port->index);
 		pmic_glink_altmode_safe(altmode, alt_port);
+	}
+
+	if (alt_port->svid != USB_TYPEC_DP_SID && alt_port->hpd_connected) {
+		drm_aux_hpd_bridge_notify(&alt_port->bridge->dev,
+					  connector_status_disconnected);
+		alt_port->hpd_connected = false;
 	}
 
 out_ack:
