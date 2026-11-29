@@ -766,6 +766,39 @@ static void wn8030_pending_outputs_and_auth(struct kunit *test)
 	nano->waking = false;
 }
 
+static void wn8030_auth_request_before_open(struct kunit *test)
+{
+	struct wn8030_test_bus *bus = test->priv;
+	struct nanosic_wn8030 *nano = &bus->nano;
+	u8 request[32] = { 0x23, 0x31, 0x38, 0x80, 0x24, 0x01, 0x01 };
+	u8 detach[32] = { 0x23, 0x31, 0x38, 0x80, 0xa2, 0, 0, 0, 0, 0 };
+	struct file file = { .private_data = &nano->auth_misc };
+	unsigned int transfers;
+
+	wn8030_test_attach(test);
+	transfers = bus->transfers;
+	/* Nobody holds nanosic_auth yet: remember the request. */
+	nanosic_wn8030_handle_vendor(nano, request, sizeof(request));
+	KUNIT_EXPECT_EQ(test, bus->transfers, transfers);
+	/* The daemon opens the device and the request is answered once. */
+	KUNIT_ASSERT_EQ(test, nanosic_auth_open(NULL, &file), 0);
+	KUNIT_EXPECT_EQ(test, bus->transfers, transfers + 1);
+	KUNIT_EXPECT_EQ(test, bus->last[7], 0x31);
+	nanosic_auth_release(NULL, &file);
+	file.private_data = &nano->auth_misc;
+	KUNIT_ASSERT_EQ(test, nanosic_auth_open(NULL, &file), 0);
+	KUNIT_EXPECT_EQ(test, bus->transfers, transfers + 1);
+	nanosic_auth_release(NULL, &file);
+	/* A request from a keyboard that has since been detached is dropped. */
+	nanosic_wn8030_handle_vendor(nano, request, sizeof(request));
+	nanosic_wn8030_handle_vendor(nano, detach, sizeof(detach));
+	transfers = bus->transfers;
+	file.private_data = &nano->auth_misc;
+	KUNIT_ASSERT_EQ(test, nanosic_auth_open(NULL, &file), 0);
+	KUNIT_EXPECT_EQ(test, bus->transfers, transfers);
+	nanosic_auth_release(NULL, &file);
+}
+
 static void wn8030_no_periodic_power(struct kunit *test)
 {
 	struct wn8030_test_bus *bus = test->priv;
@@ -793,6 +826,7 @@ static struct kunit_case wn8030_cases[] = {
 	KUNIT_CASE(wn8030_wakeup_only_asleep),
 	KUNIT_CASE(wn8030_ready_timeout_no_reset),
 	KUNIT_CASE(wn8030_pending_outputs_and_auth),
+	KUNIT_CASE(wn8030_auth_request_before_open),
 	KUNIT_CASE_SLOW(wn8030_no_periodic_power),
 	{}
 };

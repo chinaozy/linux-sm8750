@@ -147,6 +147,8 @@ struct nanosic_wn8030 {
 	struct completion auth_token_ready;
 	bool auth_open;
 	bool auth_request_pending;
+	/* the keyboard asked while nobody held nanosic_auth */
+	bool auth_request_missed;
 	u8 auth_uid[16];
 	u8 auth_challenge[16];
 	u8 auth_token[16];
@@ -990,6 +992,8 @@ static void nanosic_wn8030_handle_vendor(struct nanosic_wn8030 *nanosic,
 	else if (p[4] == 0xa2) {
 		mutex_lock(&nanosic->conn_mutex);
 		nanosic->attach = p[9];
+		if (!(p[9] & BIT(0)))
+			WRITE_ONCE(nanosic->auth_request_missed, false);
 		complete_all(&nanosic->attach_known);
 		if (nanosic->tablet_registered) {
 			input_report_switch(nanosic->tablet, SW_TABLET_MODE, !(p[9] & BIT(0)));
@@ -1045,6 +1049,8 @@ static void nanosic_wn8030_handle_vendor(struct nanosic_wn8030 *nanosic,
 	else if (p[4] == 0x24) {
 		if (nanosic->auth_open)
 			nanosic_wn8030_xm_auth_init(nanosic);
+		else
+			WRITE_ONCE(nanosic->auth_request_missed, true);
 	}
 	/* WN8012(KB) -> HOST, kb auth init */
 	else if (p[4] == 0x31 && len >= 24) {
@@ -1843,6 +1849,14 @@ static int nanosic_auth_open(struct inode *inode, struct file *file)
 		return -EBUSY;
 	nanosic->auth_open = true;
 	file->private_data = nanosic;
+	/*
+	 * The keyboard asks once when it attaches, normally before the
+	 * authentication daemon is up. Answer that request now; it asks
+	 * again by itself if this fails because the bridge is asleep.
+	 */
+	if (xchg(&nanosic->auth_request_missed, false) &&
+	    nanosic_wn8030_xm_auth_init(nanosic))
+		WRITE_ONCE(nanosic->auth_request_missed, true);
 	return 0;
 }
 
