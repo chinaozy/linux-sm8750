@@ -157,8 +157,8 @@ struct rpmh_vreg_hw_data {
  * @bypassed:			Boolean indicating if the regulator is in
  *				bypass (pass-through) mode or not.  This is
  *				only used by BOB rpmh-regulator resources.
- * @voltage_selector:		Selector used for get_voltage_sel() and
- *				set_voltage_sel() callbacks
+ * @voltage_selector:		Selector last requested through set_voltage_sel(),
+ *				or -ENOTRECOVERABLE until Linux requests one
  * @mode:			RPMh VRM regulator current framework mode
  */
 struct rpmh_vreg {
@@ -251,39 +251,31 @@ static int rpmh_regulator_vrm_set_voltage_sel(struct regulator_dev *rdev,
 	}
 
 	return _rpmh_regulator_vrm_set_voltage_sel(rdev, selector,
+					vreg->voltage_selector < 0 ||
 					selector > vreg->voltage_selector);
 }
 
-static int _rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev, int *uV)
+static int rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev)
 {
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
 	struct tcs_cmd cmd = {
 		.addr = vreg->addr + RPMH_REGULATOR_REG_VRM_VOLTAGE,
 	};
+	int mv;
 	int ret;
 
+	if (vreg->voltage_selector >= 0)
+		return regulator_list_voltage_linear_range(rdev, vreg->voltage_selector);
+
 	ret = rpmh_read(vreg->dev, &cmd);
-	if (!ret)
-		*uV = (cmd.data & RPMH_REGULATOR_VOLTAGE_MASK) * 1000;
-	else
+	if (ret) {
 		dev_err(vreg->dev, "failed to read VOLTAGE ret = %d\n", ret);
-
-	return ret;
-}
-
-static int rpmh_regulator_vrm_get_voltage_sel(struct regulator_dev *rdev)
-{
-	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
-	int ret, uV = 0;
-
-	if (vreg->voltage_selector < 0) {
-		ret = _rpmh_regulator_vrm_get_voltage(rdev, &uV);
-		if (!ret && uV != 0)
-			vreg->voltage_selector = regulator_map_voltage_linear_range(rdev,
-							uV, INT_MAX);
+		return -ENOTRECOVERABLE;
 	}
 
-	return vreg->voltage_selector;
+	/* A firmware vote need not be representable by a Linux selector. */
+	mv = cmd.data & RPMH_REGULATOR_VOLTAGE_MASK;
+	return mv ? mv * 1000 : -ENOTRECOVERABLE;
 }
 
 static int rpmh_regulator_is_enabled(struct regulator_dev *rdev)
@@ -444,7 +436,7 @@ static const struct regulator_ops rpmh_regulator_vrm_ops = {
 	.disable		= rpmh_regulator_disable,
 	.is_enabled		= rpmh_regulator_is_enabled,
 	.set_voltage_sel	= rpmh_regulator_vrm_set_voltage_sel,
-	.get_voltage_sel	= rpmh_regulator_vrm_get_voltage_sel,
+	.get_voltage		= rpmh_regulator_vrm_get_voltage,
 	.list_voltage		= regulator_list_voltage_linear_range,
 	.set_mode		= rpmh_regulator_vrm_set_mode,
 	.get_mode		= rpmh_regulator_vrm_get_mode,
@@ -455,7 +447,7 @@ static const struct regulator_ops rpmh_regulator_vrm_drms_ops = {
 	.disable		= rpmh_regulator_disable,
 	.is_enabled		= rpmh_regulator_is_enabled,
 	.set_voltage_sel	= rpmh_regulator_vrm_set_voltage_sel,
-	.get_voltage_sel	= rpmh_regulator_vrm_get_voltage_sel,
+	.get_voltage		= rpmh_regulator_vrm_get_voltage,
 	.list_voltage		= regulator_list_voltage_linear_range,
 	.set_mode		= rpmh_regulator_vrm_set_mode,
 	.get_mode		= rpmh_regulator_vrm_get_mode,
@@ -467,7 +459,7 @@ static const struct regulator_ops rpmh_regulator_vrm_bypass_ops = {
 	.disable		= rpmh_regulator_disable,
 	.is_enabled		= rpmh_regulator_is_enabled,
 	.set_voltage_sel	= rpmh_regulator_vrm_set_voltage_sel,
-	.get_voltage_sel	= rpmh_regulator_vrm_get_voltage_sel,
+	.get_voltage		= rpmh_regulator_vrm_get_voltage,
 	.list_voltage		= regulator_list_voltage_linear_range,
 	.set_mode		= rpmh_regulator_vrm_set_mode,
 	.get_mode		= rpmh_regulator_vrm_get_mode,
