@@ -3885,6 +3885,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		case BATT_CHG_CTRL_LIM_MAX:
 		case BATT_OPLUS_AUTH:
 		case BATT_OPLUS_HMAC:
+		case BATT_OPLUS_CHG_EN:
 			/* Only read through qcom_battmgr_get_property() */
 			break;
 		default:
