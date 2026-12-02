@@ -57,7 +57,6 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	struct msm_drm_private *priv = obj->dev->dev_private;
 	struct msm_context *ctx = file->driver_priv;
 	struct drm_exec exec;
-	long ret;
 
 	update_ctx_mem(file, -obj->size);
 	msm_gem_vma_put(obj);
@@ -79,11 +78,13 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 		return;
 
 	/*
-	 * Recovery may be unable to stop DMA. In that case it must retain
-	 * pending fences and BO references, but close must still let the
-	 * process exit. Leave the mappings to msm_gem_free_object() instead
-	 * of unmapping memory that the GPU might still access. The same is
-	 * safe if a signal interrupts the wait: submits hold the BO and VM.
+	 * The VMA's vm_bo holds a reference to the BO and to the VM, and
+	 * nothing but this teardown removes a VMA from a kernel managed VM.
+	 * Returning before put_iova_spaces() therefore keeps the BO, its
+	 * pages and the VM alive until reboot.  Do that only when recovery
+	 * has failed and the GPU may still access the memory.  A signal,
+	 * including the SIGKILL of an exiting client, must not skip the
+	 * teardown, so wait uninterruptibly as upstream does.
 	 *
 	 * Recheck the terminal state once a second; this is not a deadline
 	 * for releasing buffers or for completing externally owned fences.
@@ -91,10 +92,8 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	while (!dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_BOOKKEEP)) {
 		if (READ_ONCE(priv->gpu->wedged))
 			return;
-		ret = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP,
-					    true, HZ);
-		if (ret < 0)
-			return;
+		dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP,
+				      false, HZ);
 	}
 
 	msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
