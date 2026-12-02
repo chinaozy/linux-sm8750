@@ -950,6 +950,7 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 			if (ret)
 				return ret;
 			if (READ_ONCE(battmgr->buck.disable) ||
+				 READ_ONCE(battmgr->buck.time_limited) ||
 				 READ_ONCE(battmgr->charge_policy_hold) ||
 				 READ_ONCE(battmgr->charge_inhibited))
 				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -966,6 +967,10 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
 		val->intval = battmgr->status.health;
+		/* The vendor reports NOTIFY_CHGING_OVERTIME for the same state. */
+		if ((battmgr->quirks & QCOM_BATTMGR_QUIRK_OPLUS_PD) &&
+		    READ_ONCE(battmgr->buck.time_limited))
+			val->intval = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = battmgr->info.present;
@@ -1248,7 +1253,7 @@ static int qcom_battmgr_charge_enable(struct qcom_battmgr *battmgr, bool enable)
 	int ret;
 
 	enable &= !READ_ONCE(battmgr->inhibit_charge) && !READ_ONCE(battmgr->otg_request) &&
-		  !battmgr->buck.disable &&
+		  !battmgr->buck.disable && !battmgr->buck.time_limited &&
 		  !test_bit(PD_EVENT_TAIL, &battmgr->pd_events);
 
 	ret = qcom_battmgr_set_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
@@ -1617,14 +1622,15 @@ static ssize_t charge_contract_show(struct device *dev, struct device_attribute 
 		"buck_phase=%u ffc_step=%u ffc_used=%d buck_fv_mv=%d buck_fcc_ua=%d "
 		"buck_enable=%d buck_cutoff_mv=%d buck_cutoff_ma=%d buck_recharge_mv=%d "
 		"buck_v_hits=%u buck_i_hits=%u buck_full=%d buck_error=%d buck_gauge_error=%d "
-		"buck_mv=%d buck_ma=%d buck_temp=%d buck_sample_age_ms=%lld ",
+		"buck_mv=%d buck_ma=%d buck_temp=%d buck_sample_age_ms=%lld buck_rearms=%u buck_time_limited=%d ",
 		b->buck.phase, b->buck.step, b->buck.ffc_used, b->buck_fv_applied,
 		b->buck_fcc_applied, b->buck_enable_applied, b->buck.cutoff_mv,
 		b->buck.cutoff_ma, b->buck.recharge_mv, b->buck.voltage_count,
 		b->buck.current_count, b->buck.phase == ERHAI_BUCK_FULL, b->buck_error,
 		b->buck_gauge_error,
 		b->buck_sample.mv, b->buck_sample.ma, b->buck_sample.temp,
-		b->buck_sample_at ? (long long)jiffies_to_msecs(jiffies - b->buck_sample_at) : -1LL);
+		b->buck_sample_at ? (long long)jiffies_to_msecs(jiffies - b->buck_sample_at) : -1LL,
+		b->buck.rearms, b->buck.time_limited);
 	if (b->pps_ops)
 		return b->pps_ops->describe(b->pps_data, buf, len);
 	return len + sysfs_emit_at(buf, len, "state=idle\n");
@@ -2011,8 +2017,8 @@ static int qcom_battmgr_buck_pause(struct qcom_battmgr *b)
 static int qcom_battmgr_buck_apply(struct qcom_battmgr *b)
 {
 	struct erhai_buck *buck = &b->buck;
-	bool enable = !buck->disable && !b->charge_policy_hold && !b->charge_inhibited &&
-		      !READ_ONCE(b->otg_request);
+	bool enable = !buck->disable && !buck->time_limited && !b->charge_policy_hold &&
+		      !b->charge_inhibited && !READ_ONCE(b->otg_request);
 	int ret, hint, para, region, ffc = 0;
 	u32 fcc;
 
@@ -2172,9 +2178,23 @@ static unsigned int qcom_battmgr_buck_tick(struct qcom_battmgr *b)
 			b->buck.disable = true;
 		b->buck.next_sample = jiffies + msecs_to_jiffies(4000);
 	}
+	if (erhai_buck_charge_time(&b->buck, jiffies)) {
+		dev_warn(b->dev, "charging for %u h since plug-in or recharge (vendor limit, %u mAh / 250 mA): stopped until unplug\n",
+			 ERHAI_BUCK_MAX_CHARGE_S / 3600, ERHAI_BUCK_CAPACITY_MAH);
+		power_supply_changed(b->bat_psy);
+	}
 	ret = qcom_battmgr_buck_apply(b);
 	if (ret)
 		goto fail;
+	/* The next tick's apply writes the enable back, 4 s later. */
+	if (erhai_buck_stalled(&b->buck, &sample, b->buck_enable_applied == 1, jiffies)) {
+		dev_info(b->dev, "charging enabled but no charge current at %d mV, %d mA: cycling charge enable (%u)\n",
+			 sample.mv, sample.ma, b->buck.rearms);
+		ret = qcom_battmgr_buck_write(b, BATT_OPLUS_CHG_EN, 0, &b->buck_enable_applied);
+		if (ret)
+			goto fail;
+		power_supply_changed(b->bat_psy);
+	}
 	if (previous != b->buck.phase || step != b->buck.step || b->buck_error) {
 		dev_info(b->dev, "buck phase=%u step=%u FV=%d mV FCC=%d uA enable=%d cell=%d mV %d mA\n",
 			 b->buck.phase, b->buck.step, b->buck_fv_applied, b->buck_fcc_applied,
@@ -2428,7 +2448,8 @@ read_source:
 	tail = qcom_battmgr_tail_owned(battmgr);
 	dedicated |= serial_source;
 	can_probe = dedicated && battmgr->buck.phase != ERHAI_BUCK_FULL &&
-		    !battmgr->buck.disable && !READ_ONCE(battmgr->pps_suspended) &&
+		    !battmgr->buck.disable && !battmgr->buck.time_limited &&
+		    !READ_ONCE(battmgr->pps_suspended) &&
 		    !READ_ONCE(battmgr->otg_request) && !battmgr->charge_inhibited &&
 		    !battmgr->charge_policy_hold && !battmgr->charge_error;
 	can_probe_pumps = can_probe && !status.connector_blocked;
@@ -2556,7 +2577,8 @@ read_source:
 		     battmgr->pps_ops && battmgr->pps_ops->enabled() &&
 		     src.sink && !READ_ONCE(battmgr->otg_request);
 	if (prefer_pps && !battmgr->charge_inhibited && !battmgr->charge_policy_hold &&
-	    !battmgr->charge_error && battmgr->pps_ops->available(battmgr->pps_data)) {
+	    !battmgr->charge_error && !battmgr->buck.time_limited &&
+	    battmgr->pps_ops->available(battmgr->pps_data)) {
 		unsigned int delay;
 
 		/* A live APDO is affirmative evidence. Budget retries that
@@ -2685,6 +2707,7 @@ fixed_contract:
 	    qcom_battmgr_get_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_VOLT_NOW, &vbat))
 		return CHARGE_CTRL_POLL_MS;
 	if (battmgr->charge_inhibited || battmgr->charge_policy_hold || battmgr->charge_error ||
+	    battmgr->buck.time_limited ||
 	    (health != POWER_SUPPLY_HEALTH_GOOD && health != POWER_SUPPLY_HEALTH_COOL &&
 	     health != POWER_SUPPLY_HEALTH_WARM) ||
 	    vbat >= (battmgr->pd_restore ? PD_VBAT_STOP_UV : PD_VBAT_START_UV)) {
@@ -4463,7 +4486,7 @@ bool erhai_otg_charge_inhibited(void)
 {
 	guard(mutex)(&erhai_bridge_lock);
 	return !erhai_battmgr || READ_ONCE(erhai_battmgr->inhibit_charge) ||
-	       erhai_battmgr->charge_inhibited ||
+	       erhai_battmgr->charge_inhibited || erhai_battmgr->buck.time_limited ||
 	       erhai_battmgr->charge_policy_hold || erhai_battmgr->charge_error ||
 	       READ_ONCE(erhai_battmgr->otg_request);
 }

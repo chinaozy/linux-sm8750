@@ -248,6 +248,16 @@ config BATTERY_QCOM_BATTMGR
 	  which is used on modern Qualcomm platforms to provide battery and
 	  power supply information.
 
+config BATTERY_QCOM_BATTMGR_ERHAI_KUNIT_TEST
+	bool "OnePlus Pad 2 Pro buck supervisor tests" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && BATTERY_QCOM_BATTMGR
+	default KUNIT_ALL_TESTS
+	help
+	  Check when the OnePlus Pad 2 Pro buck supervisor cycles the
+	  charge enable after the charger firmware stopped a charge on its
+	  own, against samples recorded on a USB 2.0 port. No PMIC GLINK
+	  transport is used.
+
 config CHARGER_SC8541
 	tristate "Southchip SC8541 switched-capacitor charger"
 	depends on I2C

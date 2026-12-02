@@ -36,6 +36,10 @@ struct erhai_buck {
 	int fv_mv, normal_fv_mv, cutoff_mv, cutoff_ma, fcc_ma, recharge_mv;
 	int fv_decrement;
 	unsigned long next_sample, wait_until;
+	/* erhai_buck_stalled() */
+	bool stall_timing, time_limited;
+	unsigned int stall_retries, rearms;
+	unsigned long stall_since, charge_since;
 };
 
 static inline int erhai_buck_age_mv(int cycles)
@@ -120,6 +124,8 @@ static inline void erhai_buck_start(struct erhai_buck *b, unsigned long now)
 	b->ffc_region = -1;
 	b->recharged = false;
 	b->next_sample = now;
+	b->charge_since = now;
+	b->time_limited = false;
 }
 
 static inline void erhai_buck_pump_done(struct erhai_buck *b, unsigned long now)
@@ -210,6 +216,9 @@ static inline void erhai_buck_update(struct erhai_buck *b,
 			b->phase = ERHAI_BUCK_NORMAL;
 			b->sw_count = b->hw_count = b->recharge_count = 0;
 			b->recharged = true;
+			/* check_rechg restarts the charge timeout. */
+			b->charge_since = now;
+			b->time_limited = false;
 		}
 		goto limits;
 	}
@@ -244,5 +253,81 @@ limits:
 	} else if (b->phase == ERHAI_FFC_IDLE || b->phase == ERHAI_BUCK_FULL) {
 		b->disable = true;
 	}
+}
+
+/*
+ * A charge the AP still wants can be ended by the charger firmware's own
+ * charge timers: the ADSP battery manager's ChargeTimeoutTimer
+ * (chg-done-timer-ms = 28080000, 7.8 h, in the signed adsp_dtb, with a
+ * TDone state) and the PMIC fast-charge safety timer it programs
+ * (PmSchgChgr_SetFastChargeSafetyTimerCfg).  On a USB 2.0 port charging
+ * stopped 1.1 to 6.2 h into an AP boot: AP reboots do not restart these
+ * timers, while a charge enable cycle restarted charging at once.  Neither
+ * limit comes from this cell: a 2.5 W port needs more than a day to fill the
+ * 12.1 Ah pack; the vendor AP charger bounds a charge by time itself, and
+ * that bound is kept below (erhai_buck_charge_time()).
+ *
+ * The AP decides when charging ends, so the supervisor re-applies its
+ * decision once the cell has taken no current for two charging heartbeats
+ * (chg-heartbeat-timer-ms = 30000) while it enables charging below its full
+ * threshold and inside the firmware JEITA hard window (0..55 C, regions
+ * 2..7).  Nothing flows into the cell then, so a cycle costs nothing when
+ * the system load merely uses the whole input; repeated cycles in one stall
+ * back off up to 16 minutes.
+ */
+#define ERHAI_BUCK_STALL_MA		50
+#define ERHAI_BUCK_STALL_MS		60000
+#define ERHAI_BUCK_STALL_MAX_SHIFT	4
+
+static inline bool erhai_buck_stalled(struct erhai_buck *b,
+				      const struct erhai_buck_sample *s,
+				      bool enabled, unsigned long now)
+{
+	unsigned int shift = min_t(unsigned int, b->stall_retries,
+				   ERHAI_BUCK_STALL_MAX_SHIFT);
+
+	if (!enabled || b->disable || b->time_limited ||
+	    (b->phase != ERHAI_BUCK_NORMAL && b->phase != ERHAI_FFC_FAST) ||
+	    b->temp_region < 2 || b->temp_region > 7 ||
+	    s->mv >= b->cutoff_mv || s->ma > ERHAI_BUCK_STALL_MA) {
+		b->stall_timing = false;
+		b->stall_retries = 0;
+		return false;
+	}
+	if (!b->stall_timing) {
+		b->stall_timing = true;
+		b->stall_since = now;
+		return false;
+	}
+	if (time_before(now, b->stall_since + msecs_to_jiffies(ERHAI_BUCK_STALL_MS << shift)))
+		return false;
+	b->stall_timing = false;
+	b->stall_retries++;
+	b->rearms++;
+	return true;
+}
+
+/*
+ * The vendor AP charger's ceiling on one charge, enforced like the vendor's
+ * charge_timeout_work: charging is disabled once it runs out, whatever the
+ * source, until the cable is unplugged (oplus_chg_comm.c
+ * MAH_TO_MAX_CHARGE_TIME: capacity / 250 * 3600 s with
+ * oplus,batt_capacity_mah = <12140> from oplus-chg-qbg.dtsi, i.e. 48 h).
+ * It runs from plug-in, is not checked while the battery is full and starts
+ * over at each recharge, on jiffies like the vendor's delayed work.
+ */
+#define ERHAI_BUCK_CAPACITY_MAH		12140
+#define ERHAI_BUCK_MAX_CHARGE_S		(ERHAI_BUCK_CAPACITY_MAH / 250 * 3600)
+
+/* True once, when the vendor charge time runs out. */
+static inline bool erhai_buck_charge_time(struct erhai_buck *b, unsigned long now)
+{
+	if (b->time_limited || b->phase == ERHAI_BUCK_OFF || b->phase == ERHAI_BUCK_FULL)
+		return false;
+	if (time_before(now, b->charge_since +
+			msecs_to_jiffies(ERHAI_BUCK_MAX_CHARGE_S * 1000U)))
+		return false;
+	b->time_limited = true;
+	return true;
 }
 #endif
