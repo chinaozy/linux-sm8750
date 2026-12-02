@@ -753,6 +753,8 @@ msm_vma_job_run(struct drm_sched_job *_job)
 		msm_gem_unpin_active(obj);
 	}
 
+	job->bos_pinned = false;
+
 	mutex_unlock(&dev->gem_lru_mutex);
 
 	/* VM_BIND ops are synchronous, so no fence to wait on: */
@@ -772,17 +774,38 @@ msm_vma_job_free(struct drm_sched_job *_job)
 
 	drm_sched_job_cleanup(_job);
 
+	/*
+	 * A job dropped by the scheduler before it ran still holds the pins
+	 * taken in vm_bind_job_pin_objects().  Release them like
+	 * msm_vma_job_run() does; its fence has signalled with an error.
+	 */
+	if (job->bos_pinned) {
+		struct drm_device *dev = job->vm->drm;
+
+		mutex_lock(&dev->gem_lru_mutex);
+		job_foreach_bo (obj, job)
+			msm_gem_unpin_active(obj);
+		job->bos_pinned = false;
+		mutex_unlock(&dev->gem_lru_mutex);
+	}
+
 	job_foreach_bo (obj, job)
 		drm_gem_object_put(obj);
 
 	msm_submitqueue_put(job->queue);
 	dma_fence_put(job->fence);
 
-	/* In error paths, we could have unexecuted ops: */
+	/*
+	 * In error paths, and when a killed client's entity drops a job
+	 * before it ran, we could have unexecuted ops.  Each op holds a BO
+	 * reference taken in vm_op_enqueue(), normally dropped in
+	 * msm_vma_job_run():
+	 */
 	while (!list_empty(&job->vm_ops)) {
 		struct msm_vm_op *op =
 			list_first_entry(&job->vm_ops, struct msm_vm_op, node);
 		list_del(&op->node);
+		drm_gem_object_put(op->obj);
 		kfree(op);
 	}
 
