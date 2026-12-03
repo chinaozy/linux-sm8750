@@ -13,17 +13,13 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/pm_wakeup.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/spinlock.h>
-#include <linux/suspend.h>
-#include <linux/workqueue.h>
 
 #define PMIC_GLINK_SEND_TIMEOUT (5 * HZ)
-#define PMIC_GLINK_MAX_DEFERRED	64
 
 enum {
 	PMIC_GLINK_CLIENT_BATT = 0,
@@ -61,13 +57,6 @@ struct pmic_glink {
 	spinlock_t client_lock;
 	struct list_head clients;
 
-	/* notifications held back over system sleep */
-	spinlock_t defer_lock;
-	bool defer;
-	struct list_head deferred;
-	unsigned int num_deferred;
-	unsigned int num_dropped;
-	struct work_struct deliver_work;
 	struct pmic_glink_orientation orientation[PMIC_GLINK_MAX_PORTS];
 };
 
@@ -85,14 +74,6 @@ struct pmic_glink_client {
 	void (*pdr_notify)(void *priv, int state);
 	bool (*wakeup_filter)(const void *data, size_t len, void *priv);
 	void *priv;
-
-	bool stay_awake;
-};
-
-struct pmic_glink_deferred_msg {
-	struct list_head node;
-	size_t len;
-	u8 data[] __counted_by(len);
 };
 
 struct pmic_glink_orientation *
@@ -109,16 +90,6 @@ pmic_glink_get_orientation(struct pmic_glink_client *client, unsigned int port)
 }
 EXPORT_SYMBOL_GPL(pmic_glink_get_orientation);
 
-static void pmic_glink_client_relax(struct pmic_glink_client *client)
-{
-	lockdep_assert_held(&client->pg->client_lock);
-
-	if (client->stay_awake) {
-		client->stay_awake = false;
-		pm_relax(client->dev);
-	}
-}
-
 static void _devm_pmic_glink_release_client(struct device *dev, void *res)
 {
 	struct pmic_glink_client *client = (struct pmic_glink_client *)res;
@@ -127,26 +98,9 @@ static void _devm_pmic_glink_release_client(struct device *dev, void *res)
 
 	spin_lock_irqsave(&pg->client_lock, flags);
 	list_del(&client->node);
-	pmic_glink_client_relax(client);
 	spin_unlock_irqrestore(&pg->client_lock, flags);
 }
 
-/**
- * devm_pmic_glink_client_alloc() - allocate a client of the PMIC GLINK service
- * @dev:	client device, a child of the pmic_glink device
- * @id:		owner of the messages for the client
- * @cb:		called, in atomic context, with each message for the client
- * @pdr:	called, in atomic context, with the state of the remote service
- * @priv:	passed to @cb, @pdr and the wakeup filter
- *
- * A notification for a client whose @dev may wake up the system, see
- * device_may_wakeup(), is a wakeup event, unless the wakeup filter of the
- * client rejects it. Notifications that arrive during system sleep reach @cb
- * once the system has resumed.
- *
- * Return: the client, to be registered with pmic_glink_client_register(), or
- * an ERR_PTR() on failure.
- */
 struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
 						       unsigned int id,
 						       void (*cb)(const void *, size_t, void *),
@@ -196,9 +150,6 @@ void pmic_glink_client_neuter(struct pmic_glink_client *client)
 	/* The dispatch path reads these three fields under pg->client_lock,
 	 * so the teardown has to take the same lock or the two race. */
 	spin_lock_irqsave(&pg->client_lock, flags);
-	pmic_glink_client_relax(client);
-	client->dev = NULL;
-	client->wakeup_filter = NULL;
 	client->cb = pmic_glink_noop_cb;
 	client->pdr_notify = pmic_glink_noop_pdr;
 	client->priv = NULL;
@@ -268,85 +219,12 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
 }
 EXPORT_SYMBOL_GPL(pmic_glink_send);
 
-static bool pmic_glink_is_wakeup_event(struct pmic_glink_client *client,
-				       const void *data, size_t len)
-{
-	if (!client->dev || !device_may_wakeup(client->dev))
-		return false;
-
-	return !client->wakeup_filter || client->wakeup_filter(data, len, client->priv);
-}
-
-static void pmic_glink_dispatch(struct pmic_glink *pg, const void *data, size_t len)
-{
-	const struct pmic_glink_hdr *hdr = data;
-	struct pmic_glink_client *client;
-	unsigned long flags;
-
-	spin_lock_irqsave(&pg->client_lock, flags);
-	list_for_each_entry(client, &pg->clients, node) {
-		if (client->id != le32_to_cpu(hdr->owner))
-			continue;
-
-		/* From here on, the client keeps the system awake if it needs to */
-		pmic_glink_client_relax(client);
-		client->cb(data, len, client->priv);
-	}
-	spin_unlock_irqrestore(&pg->client_lock, flags);
-}
-
-static bool pmic_glink_defer(struct pmic_glink *pg, const void *data, size_t len)
-{
-	struct pmic_glink_deferred_msg *msg;
-
-	guard(spinlock_irqsave)(&pg->defer_lock);
-
-	if (!pg->defer)
-		return false;
-
-	/* Vendor notifications can be ordered commands, including identical ones. */
-	if (pg->num_deferred == PMIC_GLINK_MAX_DEFERRED) {
-		msg = list_first_entry(&pg->deferred, struct pmic_glink_deferred_msg, node);
-		list_del(&msg->node);
-		kfree(msg);
-		pg->num_deferred--;
-		pg->num_dropped++;
-	}
-
-	msg = kmalloc_flex(*msg, data, len, GFP_ATOMIC);
-	if (!msg) {
-		pg->num_dropped++;
-		return true;
-	}
-
-	msg->len = len;
-	memcpy(msg->data, data, len);
-	list_add_tail(&msg->node, &pg->deferred);
-	pg->num_deferred++;
-
-	return true;
-}
-
-static void pmic_glink_drop_deferred(struct pmic_glink *pg)
-{
-	struct pmic_glink_deferred_msg *msg, *tmp;
-
-	guard(spinlock_irqsave)(&pg->defer_lock);
-
-	list_for_each_entry_safe(msg, tmp, &pg->deferred, node) {
-		list_del(&msg->node);
-		kfree(msg);
-	}
-	pg->num_deferred = 0;
-}
-
 static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 				     int len, void *priv, u32 addr)
 {
 	struct pmic_glink_client *client;
 	struct pmic_glink_hdr *hdr;
 	struct pmic_glink *pg = dev_get_drvdata(&rpdev->dev);
-	bool notification, deferred;
 	unsigned long flags;
 
 	if (len < sizeof(*hdr)) {
@@ -356,29 +234,10 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 
 	hdr = data;
 
-	/* The sender of a request is waiting for the response */
-	notification = le32_to_cpu(hdr->type) == PMIC_GLINK_NOTIFY;
-
-	/* Defer under client_lock, to set stay_awake before it is delivered */
 	spin_lock_irqsave(&pg->client_lock, flags);
-	deferred = notification && pmic_glink_defer(pg, data, len);
 	list_for_each_entry(client, &pg->clients, node) {
-		if (client->id != le32_to_cpu(hdr->owner))
-			continue;
-
-		if (deferred) {
-			if (pmic_glink_is_wakeup_event(client, data, len)) {
-				pm_stay_awake(client->dev);
-				pm_system_wakeup();
-				client->stay_awake = true;
-			}
-			continue;
-		}
-
-		if (notification && pmic_glink_is_wakeup_event(client, data, len))
-			pm_wakeup_hard_event(client->dev);
-
-		client->cb(data, len, client->priv);
+		if (client->id == le32_to_cpu(hdr->owner))
+			client->cb(data, len, client->priv);
 	}
 	spin_unlock_irqrestore(&pg->client_lock, flags);
 
@@ -421,31 +280,19 @@ static void pmic_glink_del_aux_device(struct pmic_glink *pg,
 	auxiliary_device_uninit(aux);
 }
 
-static bool pmic_glink_deferring(struct pmic_glink *pg)
-{
-	guard(spinlock_irqsave)(&pg->defer_lock);
-
-	return pg->defer;
-}
-
-static void pmic_glink_state_notify_clients(struct pmic_glink *pg, bool replay)
+static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
 {
 	struct pmic_glink_client *client;
 	unsigned int new_state = pg->client_state;
 	unsigned long flags;
 
 	if (pg->client_state != SERVREG_SERVICE_STATE_UP) {
-		/* On UP the clients use the remote, hold that back as well */
-		if (pg->pdr_state == SERVREG_SERVICE_STATE_UP && pg->ept &&
-		    (replay || !pmic_glink_deferring(pg)))
+		if (pg->pdr_state == SERVREG_SERVICE_STATE_UP && pg->ept)
 			new_state = SERVREG_SERVICE_STATE_UP;
 	} else {
 		if (pg->pdr_state == SERVREG_SERVICE_STATE_DOWN || !pg->ept)
 			new_state = SERVREG_SERVICE_STATE_DOWN;
 	}
-
-	if (pg->pdr_state == SERVREG_SERVICE_STATE_DOWN || !pg->ept)
-		pmic_glink_drop_deferred(pg);
 
 	if (new_state != pg->client_state) {
 		if (new_state == SERVREG_SERVICE_STATE_DOWN) {
@@ -462,48 +309,6 @@ static void pmic_glink_state_notify_clients(struct pmic_glink *pg, bool replay)
 	}
 }
 
-static void pmic_glink_deliver_work(struct work_struct *work)
-{
-	struct pmic_glink *pg = container_of(work, struct pmic_glink, deliver_work);
-	struct pmic_glink_deferred_msg *msg;
-	struct pmic_glink_client *client;
-	unsigned int dropped;
-	unsigned long flags;
-
-	guard(mutex)(&pg->state_lock);
-
-	/* Publish the new service generation before delivering its notifications. */
-	pmic_glink_state_notify_clients(pg, true);
-
-	for (;;) {
-		spin_lock_irqsave(&pg->defer_lock, flags);
-		msg = list_first_entry_or_null(&pg->deferred, struct pmic_glink_deferred_msg, node);
-		if (!msg) {
-			pg->defer = false;
-			dropped = pg->num_dropped;
-			pg->num_dropped = 0;
-			spin_unlock_irqrestore(&pg->defer_lock, flags);
-			break;
-		}
-
-		list_del(&msg->node);
-		pg->num_deferred--;
-		spin_unlock_irqrestore(&pg->defer_lock, flags);
-
-		pmic_glink_dispatch(pg, msg->data, msg->len);
-		kfree(msg);
-	}
-
-	/* Release the clients whose notifications were dropped */
-	spin_lock_irqsave(&pg->client_lock, flags);
-	list_for_each_entry(client, &pg->clients, node)
-		pmic_glink_client_relax(client);
-	spin_unlock_irqrestore(&pg->client_lock, flags);
-
-	if (dropped)
-		dev_warn(pg->dev, "%u notifications lost during system sleep\n", dropped);
-}
-
 static void pmic_glink_pdr_callback(int state, char *svc_path, void *priv)
 {
 	struct pmic_glink *pg = priv;
@@ -511,7 +316,7 @@ static void pmic_glink_pdr_callback(int state, char *svc_path, void *priv)
 	guard(mutex)(&pg->state_lock);
 	pg->pdr_state = state;
 
-	pmic_glink_state_notify_clients(pg, false);
+	pmic_glink_state_notify_clients(pg);
 }
 
 static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
@@ -531,7 +336,7 @@ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
 	pg->ept = rpdev->ept;
 	if (!pg->pdr_available)
 		pg->pdr_state = SERVREG_SERVICE_STATE_UP;
-	pmic_glink_state_notify_clients(pg, false);
+	pmic_glink_state_notify_clients(pg);
 
 	return 0;
 }
@@ -549,7 +354,7 @@ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
 	pg->ept = NULL;
 	if (!pg->pdr_available)
 		pg->pdr_state = SERVREG_SERVICE_STATE_DOWN;
-	pmic_glink_state_notify_clients(pg, false);
+	pmic_glink_state_notify_clients(pg);
 }
 
 static const struct rpmsg_device_id pmic_glink_rpmsg_id_match[] = {
@@ -588,10 +393,6 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	mutex_init(&pg->state_lock);
 	for (i = 0; i < ARRAY_SIZE(pg->orientation); i++)
 		mutex_init(&pg->orientation[i].lock);
-
-	INIT_LIST_HEAD(&pg->deferred);
-	spin_lock_init(&pg->defer_lock);
-	INIT_WORK(&pg->deliver_work, pmic_glink_deliver_work);
 
 	pg->data = of_device_get_match_data(&pdev->dev);
 	if (!pg->data)
@@ -673,8 +474,6 @@ static void pmic_glink_remove(struct platform_device *pdev)
 {
 	struct pmic_glink *pg = dev_get_drvdata(&pdev->dev);
 
-	cancel_work_sync(&pg->deliver_work);
-
 	pdr_handle_release(pg->pdr);
 
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_XIAOMI_MCA))
@@ -688,34 +487,9 @@ static void pmic_glink_remove(struct platform_device *pdev)
 
 	unregister_rpmsg_driver(&pmic_glink_rpmsg_driver);
 
-	pmic_glink_drop_deferred(pg);
-
 	guard(mutex)(&__pmic_glink_lock);
 	__pmic_glink = NULL;
 }
-
-static int pmic_glink_prepare(struct device *dev)
-{
-	struct pmic_glink *pg = dev_get_drvdata(dev);
-
-	guard(spinlock_irqsave)(&pg->defer_lock);
-	pg->defer = true;
-
-	return 0;
-}
-
-static void pmic_glink_complete(struct device *dev)
-{
-	struct pmic_glink *pg = dev_get_drvdata(dev);
-
-	/* Runs once the tasks are thawed, all devices have resumed by then */
-	queue_work(system_freezable_wq, &pg->deliver_work);
-}
-
-static const struct dev_pm_ops pmic_glink_pm_ops = {
-	.prepare = pmic_glink_prepare,
-	.complete = pmic_glink_complete,
-};
 
 static const struct pmic_glink_data pmic_glink_adsp_data = {
 	.client_mask = BIT(PMIC_GLINK_CLIENT_BATT) |
@@ -758,7 +532,6 @@ static struct platform_driver pmic_glink_driver = {
 	.driver = {
 		.name = "qcom_pmic_glink",
 		.of_match_table = pmic_glink_of_match,
-		.pm = pm_sleep_ptr(&pmic_glink_pm_ops),
 	},
 };
 
