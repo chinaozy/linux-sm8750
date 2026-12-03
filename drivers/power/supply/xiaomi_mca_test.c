@@ -3242,10 +3242,10 @@ static void xiaomi_mca_test_charge_mode_reconnect(struct kunit *test)
 	INIT_DELAYED_WORK(&f->mca.poll_work, mca_test_idle_poll);
 	f->mca.charge_end = 100;
 	f->type = MCA_TYPE_SDP;
-	f->charging_enabled = 0; /* stale stop, even though the request is auto */
+	f->charging_enabled = 0; /* firmware stop; the user's request is auto */
 	KUNIT_ASSERT_EQ(test, xiaomi_mca_threshold_get(NULL, NULL, &f->mca,
 			POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
-	KUNIT_EXPECT_EQ(test, value.intval, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+	KUNIT_EXPECT_EQ(test, value.intval, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 	mca_test_wired_tick(f);
 	KUNIT_EXPECT_EQ(test, f->charging_enabled, 1);
 
@@ -3256,7 +3256,7 @@ static void xiaomi_mca_test_charge_mode_reconnect(struct kunit *test)
 	f->charging_enabled = 1; /* a replacement source reset the hardware gate */
 	KUNIT_ASSERT_EQ(test, xiaomi_mca_threshold_get(NULL, NULL, &f->mca,
 			POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
-	KUNIT_EXPECT_EQ(test, value.intval, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
+	KUNIT_EXPECT_EQ(test, value.intval, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 	f->mca.input_generation++;
 	mca_test_wired_tick(f);
 	KUNIT_EXPECT_EQ(test, f->charging_enabled, 0);

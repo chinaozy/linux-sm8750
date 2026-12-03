@@ -6463,25 +6463,15 @@ static int xiaomi_mca_threshold_get(struct power_supply *psy,
 {
 	struct xiaomi_mca *mca = data;
 
-	if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR) {
-		u32 enabled;
-		int ret;
-
-		/* The power-supply core holds extensions_sem here. Take only the
-		 * transport lock, never the policy lock that reads the two gauges.
-		 */
-		ret = xiaomi_mca_read(mca, MCA_PROP_CHARGING_ENABLED, &enabled);
-		if (ret)
-			return ret;
-		if (enabled > 1)
-			return -ENODATA;
-		val->intval = enabled || READ_ONCE(mca->cp) == MCA_CP_ON ?
-			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO : POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
-		return 0;
-	}
-
 	guard(spinlock_irqsave)(&mca->rx_lock);
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		/* The control reads back the user's setting. A firmware stop at
+		 * full or on protection is reported by the gauges' status.
+		 */
+		val->intval = mca->inhibit_charge ?
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE : POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 		val->intval = mca->charge_start;
 		return 0;

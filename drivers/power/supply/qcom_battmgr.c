@@ -906,7 +906,7 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 {
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	enum qcom_battmgr_unit unit = battmgr->unit;
-	u32 raw_ua, enabled;
+	u32 raw_ua;
 	int ret;
 
 	if (!battmgr->service_up)
@@ -924,14 +924,11 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
-		ret = qcom_battmgr_get_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
-						BATT_OPLUS_CHG_EN, &enabled);
-		if (ret)
-			return ret;
-		if (enabled > 1)
-			return -ENODATA;
-		val->intval = enabled ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
-				       POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		/* The control reads back the user's setting. Limit, full and
+		 * protection stops are reported through STATUS.
+		 */
+		val->intval = READ_ONCE(battmgr->inhibit_charge) ?
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE : POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = battmgr->status.status;
