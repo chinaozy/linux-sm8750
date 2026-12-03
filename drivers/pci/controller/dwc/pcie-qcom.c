@@ -206,6 +206,7 @@
 
 #define PERST_DELAY_US				1000
 #define FLUSH_TIMEOUT_US			100
+#define LINK_DISABLE_TIMEOUT_US			(100 * USEC_PER_MSEC)
 
 #define QCOM_PCIE_CRC8_POLYNOMIAL		(BIT(2) | BIT(1) | BIT(0))
 
@@ -1867,10 +1868,51 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
 	struct dw_pcie *pci = pcie->pci;
 	struct dw_pcie_rp *pp = &pci->pp;
+	bool link_disabled = false;
+	u16 offset, lnkctl;
 	u32 val;
 	int ret;
 
 	guard(mutex)(&pcie->reset_lock);
+
+	/*
+	 * The reset takes the link down on purpose when the PCI core resets the
+	 * bus below this Root Port, e.g. to reset or power-cycle the endpoint.
+	 * Mask the global IRQ events so that this is not handled as a surprise
+	 * link down, which would block outbound accesses and request another
+	 * Root Port reset once this one has completed.
+	 */
+	if (pcie->global_irq) {
+		writel(0, pcie->parf + PARF_INT_ALL_MASK);
+		/* Flush the write so the events are masked before the link drops */
+		readl(pcie->parf + PARF_INT_ALL_MASK);
+	}
+
+	/*
+	 * In that case the link is still up. Disable it, so that it goes down
+	 * in an orderly way before the flush below, instead of dropping only
+	 * when qcom_pcie_host_deinit() asserts PERST# and powers the endpoint
+	 * off. On SM8750 the latter leaves the core faulting on the first DBI
+	 * access after qcom_pcie_host_init().
+	 */
+	if (dw_pcie_link_up(pci)) {
+		offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+		lnkctl = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKCTL);
+		dw_pcie_writew_dbi(pci, offset + PCI_EXP_LNKCTL,
+				   lnkctl | PCI_EXP_LNKCTL_LD);
+		link_disabled = true;
+
+		ret = readl_relaxed_poll_timeout(pcie->parf + PARF_LTSSM, val,
+				FIELD_GET(PARF_LTSSM_STATE_MASK, val) >=
+				DW_PCIE_LTSSM_DISABLED_IDLE &&
+				FIELD_GET(PARF_LTSSM_STATE_MASK, val) <=
+				DW_PCIE_LTSSM_DISABLED, 10,
+				LINK_DISABLE_TIMEOUT_US);
+		if (ret) {
+			dev_err(dev, "Link disable failed: %d\n", ret);
+			goto err_restore;
+		}
+	}
 
 	/* Wait for the pending transactions to be completed */
 	ret = readl_relaxed_poll_timeout(pcie->parf + PARF_STATUS, val,
@@ -1878,7 +1920,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 					 FLUSH_TIMEOUT_US);
 	if (ret) {
 		dev_err(dev, "Flush completion failed: %d\n", ret);
-		return ret;
+		goto err_restore;
 	}
 
 	/* Clear the FLUSH_MODE to allow the core to be reset */
@@ -1892,7 +1934,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 					 FLUSH_TIMEOUT_US);
 	if (ret) {
 		dev_err(dev, "Flush mode clear failed: %d\n", ret);
-		return ret;
+		goto err_restore;
 	}
 
 	qcom_pcie_host_deinit(pp);
@@ -1909,11 +1951,14 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 
 	/*
 	 * Re-enable global IRQ events as the PARF_INT_ALL_MASK register is
-	 * non-sticky.
+	 * non-sticky. Drop the link down event of this reset first.
 	 */
-	if (pcie->global_irq)
+	if (pcie->global_irq) {
+		writel_relaxed(PARF_INT_ALL_LINK_DOWN,
+			       pcie->parf + PARF_INT_ALL_CLEAR);
 		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
 				pcie->parf + PARF_INT_ALL_MASK);
+	}
 
 	qcom_pcie_start_link(pci);
 
@@ -1927,6 +1972,17 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	dev_dbg(dev, "Root Port reset completed\n");
 
 	return 0;
+
+err_restore:
+	/* The core was not reset, so bring the link back up */
+	if (link_disabled)
+		dw_pcie_writew_dbi(pci, offset + PCI_EXP_LNKCTL, lnkctl);
+
+	if (pcie->global_irq)
+		writel(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+		       pcie->parf + PARF_INT_ALL_MASK);
+
+	return ret;
 }
 
 static int qcom_pcie_link_transition_count(struct seq_file *s, void *data)
