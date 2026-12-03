@@ -108,6 +108,64 @@ static void glink_test_registration(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->unregister_commands, 1);
 }
 
+/*
+ * The remote restarted (DOWN then UP) before the worker ran: the worker
+ * registers anew, and the re-registered instance does not keep the
+ * notification mask or a pending event of the previous firmware, which
+ * would index the freed connectors or block every later connector change.
+ */
+static void glink_test_restart(struct kunit *test)
+{
+	static const struct ucsi_operations ops = {
+		.read_version = glink_test_version,
+		.read_cci = glink_test_cci,
+		.poll_cci = glink_test_cci,
+		.read_message_in = glink_test_message,
+		.sync_control = glink_test_sync,
+		.async_control = glink_test_async,
+	};
+	struct glink_ucsi_test *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->glink.dev = kunit_device_register(test, "ucsi-glink-restart");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, f->glink.dev);
+	spin_lock_init(&f->glink.state_lock);
+	INIT_WORK(&f->glink.register_work, pmic_glink_ucsi_register);
+	INIT_WORK(&f->glink.notify_work, pmic_glink_ucsi_notify);
+	f->glink.ucsi = ucsi_create(f->glink.dev, &ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, f->glink.ucsi);
+	ucsi_set_drvdata(f->glink.ucsi, f);
+	kunit_add_action_or_reset(test, glink_test_cleanup, f);
+
+	f->version = 0x100;
+	pmic_glink_ucsi_pdr_notify(&f->glink, SERVREG_SERVICE_STATE_UP);
+	flush_work(&f->glink.register_work);
+	KUNIT_ASSERT_TRUE(test, f->glink.ucsi_registered);
+	cancel_delayed_work_sync(&f->glink.ucsi->work);
+
+	/* State the previous firmware left behind */
+	f->glink.ucsi->ntfy = UCSI_ENABLE_NTFY_CONNECTOR_CHANGE;
+	set_bit(EVENT_PENDING, &f->glink.ucsi->flags);
+
+	/* DOWN and UP back to back, both before the worker runs */
+	cancel_work_sync(&f->glink.register_work);
+	scoped_guard(spinlock_irqsave, &f->glink.state_lock) {
+		f->glink.pd_running = false;
+		f->glink.pd_restarted = true;
+		f->glink.pd_running = true;
+	}
+	pmic_glink_ucsi_register(&f->glink.register_work);
+	KUNIT_EXPECT_EQ(test, f->unregister_commands, 1);
+	KUNIT_EXPECT_TRUE(test, f->glink.ucsi_registered);
+	KUNIT_EXPECT_FALSE(test, f->glink.pd_restarted);
+	KUNIT_EXPECT_EQ(test, f->glink.ucsi->ntfy, 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(EVENT_PENDING, &f->glink.ucsi->flags));
+
+	/* An early connector change is ignored, not indexed into NULL */
+	ucsi_connector_change(f->glink.ucsi, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(EVENT_PENDING, &f->glink.ucsi->flags));
+}
+
 static void glink_test_connection_edges(struct kunit *test)
 {
 	struct pmic_glink_orientation shared = {};
@@ -164,6 +222,7 @@ static void glink_test_coalesced_orientation(struct kunit *test)
 static struct kunit_case glink_ucsi_cases[] = {
 	KUNIT_CASE(glink_test_coalesced_orientation),
 	KUNIT_CASE(glink_test_registration),
+	KUNIT_CASE(glink_test_restart),
 	KUNIT_CASE(glink_test_connection_edges),
 	{}
 };

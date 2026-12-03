@@ -2432,17 +2432,26 @@ void ucsi_unregister(struct ucsi *ucsi)
 	/* Disable notifications */
 	ucsi->ops->async_control(ucsi, cmd);
 
-	if (!ucsi->connector)
-		return;
+	/*
+	 * The transport may register this instance again, after a restart of
+	 * the PPM for one. Until ucsi_init() has allocated the connectors anew,
+	 * a connector change must be treated as early, not indexed into them.
+	 */
+	ucsi->ntfy = 0;
 
-	for (i = 0; i < ucsi->cap.num_connectors; i++) {
-		cancel_work_sync(&ucsi->connector[i].work);
-		ucsi_unregister_port(&ucsi->connector[i]);
-		lockdep_unregister_key(&ucsi->connector[i].lock_key);
+	if (ucsi->connector) {
+		for (i = 0; i < ucsi->cap.num_connectors; i++) {
+			cancel_work_sync(&ucsi->connector[i].work);
+			ucsi_unregister_port(&ucsi->connector[i]);
+			lockdep_unregister_key(&ucsi->connector[i].lock_key);
+		}
+
+		kfree(ucsi->connector);
+		ucsi->connector = NULL;
 	}
 
-	kfree(ucsi->connector);
-	ucsi->connector = NULL;
+	/* An event whose work was cancelled above was never acknowledged */
+	clear_bit(EVENT_PENDING, &ucsi->flags);
 }
 EXPORT_SYMBOL_GPL(ucsi_unregister);
 
