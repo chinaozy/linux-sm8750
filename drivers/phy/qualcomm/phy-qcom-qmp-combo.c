@@ -4321,6 +4321,15 @@ static int qmp_combo_dp_exit(struct phy *phy)
 	return 0;
 }
 
+/*
+ * Outside USB3-only mode the DP PHY drives lanes while powered on; the common
+ * block must not be reprogrammed under it.
+ */
+static bool qmp_combo_dp_holds_lanes(struct qmp_combo *qmp)
+{
+	return qmp->dp_powered_on && qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY;
+}
+
 static int qmp_combo_dp_power_on(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
@@ -4330,6 +4339,17 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	int ret;
 
 	guard(mutex)(&qmp->typec_mutex);
+	/*
+	 * A Type-C change that arrived while DP was off must set the lanes
+	 * before DP trains on them. Once DP holds the lanes, the change waits
+	 * for DP power-off again.
+	 */
+	if (qmp->mode_pending && !qmp_combo_dp_holds_lanes(qmp)) {
+		ret = qmp_combo_apply_typec(qmp, qmp->pending_mode);
+		if (ret)
+			dev_err(qmp->dev, "failed to apply mode before DP power-on: %d\n", ret);
+	}
+
 	mutex_lock(&qmp->phy_mutex);
 	if (!qmp->com_enabled) {
 		ret = -EIO;
@@ -4355,15 +4375,6 @@ out_unlock:
 	mutex_unlock(&qmp->phy_mutex);
 
 	return ret;
-}
-
-/*
- * Outside USB3-only mode the DP PHY drives lanes while powered on; the common
- * block must not be reprogrammed under it.
- */
-static bool qmp_combo_dp_holds_lanes(struct qmp_combo *qmp)
-{
-	return qmp->dp_powered_on && qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY;
 }
 
 static int qmp_combo_dp_power_off(struct phy *phy)
@@ -5247,10 +5258,16 @@ static int qmp_combo_register_clocks(struct qmp_combo *qmp, struct device_node *
 }
 
 #if IS_ENABLED(CONFIG_TYPEC)
-/* Leave DP's lanes alone, but do not train USB3 against a stale assignment. */
+/*
+ * Leave DP's lanes alone, but do not train USB3 against a stale assignment.
+ * Dropping DP from USB3+DP keeps the USB3 lanes where they are.
+ */
 static void qmp_combo_update_usb_block(struct qmp_combo *qmp)
 {
-	bool blocked = qmp->pending_mode != qmp->qmpphy_mode ||
+	bool usb_lanes_kept = qmp->pending_mode == qmp->qmpphy_mode ||
+			      (qmp->qmpphy_mode == QMPPHY_MODE_USB3DP &&
+			       qmp->pending_mode == QMPPHY_MODE_USB3_ONLY);
+	bool blocked = !usb_lanes_kept ||
 		       qmp->requested_orientation != qmp->orientation;
 	int ret;
 

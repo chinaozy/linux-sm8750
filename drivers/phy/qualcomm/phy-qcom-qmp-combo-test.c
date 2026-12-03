@@ -412,6 +412,50 @@ static void qmp_combo_test_deferred_restart_failure(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->available);
 }
 
+static void qmp_combo_test_dp_release_keeps_usb(struct kunit *test)
+{
+	struct qmp_combo_test *ctx = test->priv;
+	struct qmp_combo *qmp = &ctx->qmp;
+
+	KUNIT_ASSERT_EQ(test, qmp_combo_test_request(qmp, QMPPHY_MODE_USB3DP), 0);
+	qmp->dp_powered_on = true;
+	/* Unplugging a dock: USB3 keeps its lanes until DP powers off. */
+	KUNIT_ASSERT_EQ(test, qmp_combo_test_request(qmp, QMPPHY_MODE_USB3_ONLY), 0);
+	KUNIT_EXPECT_TRUE(test, qmp->mode_pending);
+	KUNIT_EXPECT_FALSE(test, qmp->usb3_blocked);
+	KUNIT_EXPECT_TRUE(test, ctx->available);
+	KUNIT_EXPECT_EQ(test, ctx->completes, 1U);
+	KUNIT_ASSERT_EQ(test, qmp_combo_dp_power_off(&ctx->dp_phy), 0);
+	KUNIT_EXPECT_EQ(test, qmp->qmpphy_mode, QMPPHY_MODE_USB3_ONLY);
+	KUNIT_EXPECT_FALSE(test, qmp->mode_pending);
+	KUNIT_EXPECT_TRUE(test, ctx->available);
+}
+
+static void qmp_combo_test_dp_power_on_applies_pending(struct kunit *test)
+{
+	struct qmp_combo_test *ctx = test->priv;
+	struct qmp_combo *qmp = &ctx->qmp;
+
+	/* A flip deferred across system sleep, DP powering on afterwards. */
+	qmp->mode_pending = true;
+	qmp->pending_mode = QMPPHY_MODE_USB3DP;
+	qmp->requested_orientation = TYPEC_ORIENTATION_REVERSE;
+	/* No common block: the power-on body stops before touching registers. */
+	KUNIT_EXPECT_EQ(test, qmp_combo_dp_power_on(&ctx->dp_phy), -EIO);
+	KUNIT_EXPECT_EQ(test, qmp->qmpphy_mode, QMPPHY_MODE_USB3DP);
+	KUNIT_EXPECT_EQ(test, qmp->orientation, TYPEC_ORIENTATION_REVERSE);
+	KUNIT_EXPECT_FALSE(test, qmp->mode_pending);
+	KUNIT_EXPECT_EQ(test, ctx->completes, 1U);
+
+	/* While DP holds the lanes, a later change still waits. */
+	qmp->dp_powered_on = true;
+	qmp->mode_pending = true;
+	qmp->requested_orientation = TYPEC_ORIENTATION_NORMAL;
+	KUNIT_EXPECT_EQ(test, qmp_combo_dp_power_on(&ctx->dp_phy), -EIO);
+	KUNIT_EXPECT_EQ(test, qmp->orientation, TYPEC_ORIENTATION_REVERSE);
+	KUNIT_EXPECT_TRUE(test, qmp->mode_pending);
+}
+
 static struct kunit_case qmp_combo_test_cases[] = {
 	KUNIT_CASE(qmp_combo_test_restart_failure),
 	KUNIT_CASE(qmp_combo_test_sleep_defers_apply),
@@ -429,6 +473,8 @@ static struct kunit_case qmp_combo_test_cases[] = {
 	KUNIT_CASE(qmp_combo_test_pending_orientation),
 	KUNIT_CASE(qmp_combo_test_redundant_pending),
 	KUNIT_CASE(qmp_combo_test_common_failure),
+	KUNIT_CASE(qmp_combo_test_dp_release_keeps_usb),
+	KUNIT_CASE(qmp_combo_test_dp_power_on_applies_pending),
 	{}
 };
 
