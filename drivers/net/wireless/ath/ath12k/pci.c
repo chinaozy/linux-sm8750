@@ -1447,10 +1447,67 @@ static void ath12k_pci_coredump_download(struct ath12k_base *ab)
 }
 #endif
 
+/*
+ * ath12k_pci_power_down() stops MHI and resets the SoC, but leaves the device
+ * powered. Before the device is started again, e.g. after cold boot
+ * calibration or a firmware crash, reset the function as well. When the
+ * power of the device is controlled by the host through PCI pwrctrl, this
+ * reset goes through the Root Port and powers the device off and on again;
+ * the PCI core restores the config space, including MSI and ASPM, afterwards.
+ */
+static int ath12k_pci_power_cycle(struct ath12k_pci *ab_pci, bool dev_locked)
+{
+	struct pci_dev *pdev = ab_pci->pdev;
+	struct pci_dev *bridge;
+	int ret;
+
+	if (dev_locked) {
+		/*
+		 * remove() holds the device lock, which pci_reset_function()
+		 * takes after the bridge lock, so only try the latter.
+		 */
+		bridge = pci_upstream_bridge(pdev);
+		if (bridge && !pci_dev_trylock(bridge)) {
+			ret = -EAGAIN;
+		} else {
+			ret = pci_reset_function_locked(pdev);
+			if (bridge)
+				pci_dev_unlock(bridge);
+		}
+	} else {
+		/*
+		 * The calibration and recovery works that power up the device
+		 * are flushed by remove() with the device lock held, so only
+		 * try to take it.
+		 */
+		ret = pci_try_reset_function(pdev);
+	}
+
+	if (ret) {
+		ath12k_warn(ab_pci->ab, "failed to power cycle the device: %d\n",
+			    ret);
+		/* Do it before the next power up then */
+		if (ret == -EAGAIN)
+			set_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags);
+		return ret;
+	}
+
+	ath12k_dbg(ab_pci->ab, ATH12K_DBG_PCI, "device power cycled\n");
+
+	return 0;
+}
+
 int ath12k_pci_power_up(struct ath12k_base *ab)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 	int ret;
+
+	if (test_and_clear_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags)) {
+		ret = ath12k_pci_power_cycle(ab_pci, false);
+		/* A device whose reset failed half way must not be accessed */
+		if (ret && ret != -EAGAIN)
+			return ret;
+	}
 
 	ab_pci->register_window = 0;
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
@@ -1481,6 +1538,13 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+
+	/*
+	 * Except across system suspend, power cycle the device before it is
+	 * powered up the next time, see ath12k_pci_power_cycle().
+	 */
+	if (!is_suspend)
+		set_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags);
 
 	/* Calibration powers up MHI before mission-mode CE setup. */
 	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
@@ -1732,6 +1796,10 @@ qmi_fail:
 	ath12k_ce_free_pipes(ab);
 
 	ab_pci->device_family_ops->arch_deinit(ab);
+
+	/* Leave a powered down device off and on again for the next probe */
+	if (test_and_clear_bit(ATH12K_PCI_FLAG_POWER_CYCLE, &ab_pci->flags))
+		ath12k_pci_power_cycle(ab_pci, true);
 
 	ath12k_core_free(ab);
 }
