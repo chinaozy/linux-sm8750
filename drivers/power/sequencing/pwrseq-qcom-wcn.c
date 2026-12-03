@@ -8,6 +8,7 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -22,6 +23,7 @@ struct pwrseq_qcom_wcn_pdata {
 	size_t num_vregs;
 	unsigned int pwup_delay_ms;
 	unsigned int gpio_enable_delay_ms;
+	unsigned int wlan_off_delay_ms;
 	const struct pwrseq_target_data **targets;
 	bool has_vddio; /* separate VDD IO regulator */
 	int (*match)(struct pwrseq_device *pwrseq, struct device *dev);
@@ -38,6 +40,7 @@ struct pwrseq_qcom_wcn_ctx {
 	struct gpio_desc *xo_clk_gpio;
 	struct clk *clk;
 	unsigned long last_gpio_enable_jf;
+	ktime_t last_wlan_disable;
 };
 
 static void pwrseq_qcom_wcn_ensure_gpio_delay(struct pwrseq_qcom_wcn_ctx *ctx)
@@ -210,10 +213,29 @@ static const struct pwrseq_unit_data pwrseq_qcom_wcn6855_bt_unit_data = {
 	.disable = pwrseq_qcom_wcn_bt_disable,
 };
 
+/*
+ * Once WLAN_EN has been deasserted, keep it low for the minimum power-off
+ * time of the chip before asserting it again. Otherwise a quick off/on, as
+ * done when the PCI host resets the link to power-cycle the endpoint, does
+ * not take the WLAN part through a full power-on reset.
+ */
+static void pwrseq_qcom_wcn_ensure_wlan_off_delay(struct pwrseq_qcom_wcn_ctx *ctx)
+{
+	s64 off_ms;
+
+	if (!ctx->pdata->wlan_off_delay_ms || !ctx->last_wlan_disable)
+		return;
+
+	off_ms = ktime_ms_delta(ktime_get_boottime(), ctx->last_wlan_disable);
+	if (off_ms < ctx->pdata->wlan_off_delay_ms)
+		msleep(ctx->pdata->wlan_off_delay_ms - off_ms);
+}
+
 static int pwrseq_qcom_wcn_wlan_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
+	pwrseq_qcom_wcn_ensure_wlan_off_delay(ctx);
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
 	ctx->last_gpio_enable_jf = jiffies;
@@ -226,6 +248,7 @@ static int pwrseq_qcom_wcn_wlan_disable(struct pwrseq_device *pwrseq)
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
+	ctx->last_wlan_disable = ktime_get_boottime();
 
 	return 0;
 }
@@ -428,6 +451,7 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7850_of_data = {
 	.vregs = pwrseq_wcn7850_vregs,
 	.num_vregs = ARRAY_SIZE(pwrseq_wcn7850_vregs),
 	.pwup_delay_ms = 100,
+	.wlan_off_delay_ms = 100,
 	.targets = pwrseq_qcom_wcn_targets,
 };
 
@@ -444,6 +468,7 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7860_of_data = {
 	.vregs = pwrseq_wcn7860_vregs,
 	.num_vregs = ARRAY_SIZE(pwrseq_wcn7860_vregs),
 	.pwup_delay_ms = 100,
+	.wlan_off_delay_ms = 100,
 	.targets = pwrseq_qcom_wcn_targets,
 };
 
