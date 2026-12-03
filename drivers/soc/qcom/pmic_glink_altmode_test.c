@@ -344,6 +344,38 @@ static void altmode_test_disconnect_with_error(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ack_calls, 1);
 }
 
+/* Leaving DP mode with only a USB notification still reports HPD low, once. */
+static void altmode_test_leave_dp_hpd_low(struct kunit *test)
+{
+	struct altmode_test_ctx *ctx = test->priv;
+
+	pmic_glink_altmode_worker(&ctx->port.work);
+	KUNIT_ASSERT_EQ(test, ctx->hpd_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_status, connector_status_connected);
+
+	ctx->port.svid = 0;
+	ctx->port.mux_ctrl = MUX_CTRL_STATE_USB3_ONLY;
+	pmic_glink_altmode_worker(&ctx->port.work);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_status, connector_status_disconnected);
+
+	ctx->port.mux_ctrl = MUX_CTRL_STATE_NO_CONN;
+	pmic_glink_altmode_worker(&ctx->port.work);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->ack_calls, 3);
+}
+
+/* A port that never reported HPD high gets no hotplug event from USB notifications. */
+static void altmode_test_usb_without_dp(struct kunit *test)
+{
+	struct altmode_test_ctx *ctx = test->priv;
+
+	ctx->port.svid = 0;
+	ctx->port.mux_ctrl = MUX_CTRL_STATE_USB3_ONLY;
+	pmic_glink_altmode_worker(&ctx->port.work);
+	KUNIT_EXPECT_EQ(test, ctx->hpd_calls, 0);
+}
+
 static void altmode_test_ack_only(struct kunit *test)
 {
 	struct altmode_test_ctx *ctx = test->priv;
@@ -390,6 +422,8 @@ static struct kunit_case altmode_test_cases[] = {
 	KUNIT_CASE(altmode_test_worker_mux_error),
 	KUNIT_CASE(altmode_test_worker_retimer_error),
 	KUNIT_CASE(altmode_test_disconnect_with_error),
+	KUNIT_CASE(altmode_test_leave_dp_hpd_low),
+	KUNIT_CASE(altmode_test_usb_without_dp),
 	{ }
 };
 
