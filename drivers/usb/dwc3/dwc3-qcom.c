@@ -575,7 +575,14 @@ static void dwc3_qcom_sync_phy_mode(struct work_struct *work)
 	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom, mode_work);
 	int ret;
 
-	/* The freezable queue runs after dpm_complete() unblocks device probing. */
+	/*
+	 * The freezable queue runs after dpm_complete() unblocks device probing.
+	 * Only from here can a PHY change restart xHCI, so the system PM
+	 * deferral ends here rather than in .complete: DRM's .complete may
+	 * power DP on later in dpm_complete().
+	 */
+	scoped_guard(mutex, &qcom->dwc.mutex)
+		qcom->pm_transition = false;
 	ret = qmp_combo_sync_usb_mode(qcom->dwc.usb3_generic_phy[0]);
 	if (ret)
 		dev_err(qcom->dev, "failed to apply deferred PHY mode: %d\n", ret);
@@ -985,9 +992,11 @@ static void dwc3_qcom_complete(struct device *dev)
 
 	guard(mutex)(&dwc->mutex);
 	dwc3_pm_complete(dwc);
-	qcom->pm_transition = false;
+	/* The deferred sync ends the transition once probing works again. */
 	if (qcom->mode_registered)
 		queue_work(system_freezable_wq, &qcom->mode_work);
+	else
+		qcom->pm_transition = false;
 }
 
 static int dwc3_qcom_prepare(struct device *dev)
