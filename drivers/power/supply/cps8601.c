@@ -14,16 +14,19 @@
  * from the stock vendor_dlkm; see ~/erhai-pen/disasm-keyfuncs.txt and
  * ~/erhai-pen/fw-update-notes.md.
  *
- * The firmware check follows the vendor fw_update_work_func, which the
- * vendor init_work runs once per probe: wireless_pen/<project>/
- * cps8601_firmware.bin, which the stock ODM partition carries, is requested,
- * its header version is compared against the running firmware, and only on
- * a mismatch is the embedded bootloader loaded into chip SRAM and the image
- * written to MTP and verified.  With the stock image both report 0x011e and
- * nothing is written.  The application stays in MTP, so the check runs once
- * per boot, not after each resume.  Unlike the vendor, a missing image or a
- * failed update is not fatal: init keeps going with the firmware the chip
- * currently runs.
+ * Power-up follows the stock init_work_func and fw_update_work_func
+ * (OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
+ * cc463675, vendor/oplus/kernel/charger/wireless_pen/oplus_cps8601.c):
+ * rail, wake, sw_en, then the firmware check before the chip ID is read.
+ * The check reads the application version over the 16-bit register window;
+ * when that window is silent or reports another version than
+ * wireless_pen/<project>/cps8601_firmware.bin (shipped on the stock ODM
+ * partition), the ROM bootloader is loaded through the 32-bit SRAM window
+ * and the image is written to MTP and verified.  With the stock image both
+ * report 0x011e and nothing is written.  The image is requested once per
+ * boot and kept; the check itself runs at every power-up, as the stock
+ * driver does at its only power-up.  Unlike the vendor, a missing image or
+ * a failed update is not fatal by itself: init goes on to the chip ID read.
  */
 
 #include <linux/module.h>
@@ -82,6 +85,12 @@ struct cps8601_hboost_msg {
 	u8			reserved[3];
 } __packed;
 
+/* stock wireless_pen_set_hboost_vout_resp: a non-zero ret_code is a refusal */
+struct cps8601_hboost_resp {
+	struct pmic_glink_hdr	hdr;
+	__le32			ret_code;
+} __packed;
+
 /*
  * Firmware SRAM update registers (vendor cps_do_fw_update /
  * cps_load_bootloader).  These live in a separate address space the chip
@@ -118,6 +127,10 @@ struct cps8601_hboost_msg {
 #define CPS8601_BOOT_ST_DONE		0x20
 
 #define CPS8601_FW_RETRIES		5	/* vendor retry count, update and request alike */
+#define CPS8601_ID_RETRIES		5	/* stock cps_wls_chipid_check, 100 ms apart */
+#define CPS8601_WAKE_LEAD_MS		20	/* wake ahead of sw_en, see cps8601_power_on() */
+#define CPS8601_WAKE_WAIT_MS		2500	/* stock TX_WAKEUP_WAIT_MS */
+#define CPS8601_HBOOST_RETRY_MS	500	/* stock BOOST_SET_DELAY_500MS */
 #define CPS8601_FW_BIN_VER_OFF		0xc4	/* image header: big-endian version */
 #define CPS8601_FW_BLOCK		0x100	/* SRAM window / flash block size */
 
@@ -161,20 +174,22 @@ struct cps8601 {
 	struct gpio_desc	*sw_en_gpiod;
 
 	struct work_struct	init_work;
-	struct delayed_work	ready_work;
+	struct delayed_work	retry_work;
 	struct work_struct	attach_work;
 	struct notifier_block pm_nb;
 	bool suspended;
 	bool hboost_active;
 	struct completion	hboost_ack;
+	u32			hboost_ret;
 	struct pmic_glink_client *pgclient;
 	bool			service_up;
 
 	int			irq;
 	bool			irq_armed;
 	unsigned int		init_retries;
-	/* The application firmware is nonvolatile across suspend/resume. */
-	bool			fw_checked;
+	/* application image, requested once per boot (NULL if absent) */
+	const struct firmware	*fw;
+	bool			fw_requested;
 
 	u16			fw_version;
 	u16			chip_id;
@@ -198,12 +213,14 @@ static void cps8601_glink_rx(const void *data, size_t len, void *priv)
 {
 	struct cps8601 *chip = priv;
 
-	const struct pmic_glink_hdr *hdr = data;
+	const struct cps8601_hboost_resp *resp = data;
 
-	if (len >= sizeof(*hdr) &&
-	    le32_to_cpu(hdr->owner) == CPS8601_HBOOST_OWNER &&
-	    le32_to_cpu(hdr->opcode) == CPS8601_HBOOST_OPCODE)
-		complete(&chip->hboost_ack);
+	if (len < sizeof(*resp) ||
+	    le32_to_cpu(resp->hdr.owner) != CPS8601_HBOOST_OWNER ||
+	    le32_to_cpu(resp->hdr.opcode) != CPS8601_HBOOST_OPCODE)
+		return;
+	WRITE_ONCE(chip->hboost_ret, le32_to_cpu(resp->ret_code));
+	complete(&chip->hboost_ack);
 }
 
 static void cps8601_pdr_notify(void *priv, int state)
@@ -218,6 +235,7 @@ static void cps8601_pdr_notify(void *priv, int state)
 static int cps8601_hboost_req(struct cps8601 *chip, u8 code)
 {
 	struct cps8601_hboost_msg msg = { };
+	u32 refused;
 	int ret, i;
 
 	/* Without our own glink client the only route left is the
@@ -254,13 +272,22 @@ static int cps8601_hboost_req(struct cps8601 *chip, u8 code)
 		ret = pmic_glink_send(chip->pgclient, (void *)&msg, sizeof(msg));
 		if (ret && ret != -ECONNRESET)
 			return ret;
-		if (wait_for_completion_timeout(&chip->hboost_ack,
-						msecs_to_jiffies(512))) {
+		if (!wait_for_completion_timeout(&chip->hboost_ack,
+						 msecs_to_jiffies(512)))
+			continue;
+		/* stock handle_hboost_notification: only ret_code 0 is a
+		 * set rail; a refusal is retried like a missing reply */
+		refused = READ_ONCE(chip->hboost_ret);
+		if (!refused) {
 			chip->hboost_active = !!code;
 			dev_info(chip->dev, "hboost %u ACKed (round %d, own client %d)\n",
 				 code, i + 1, !!chip->pgclient);
 			return 0;
 		}
+		dev_warn_ratelimited(chip->dev, "hboost %u refused by ADSP (ret %#x, round %d)\n",
+				     code, refused, i + 1);
+		if (code)
+			msleep(CPS8601_HBOOST_RETRY_MS);
 	}
 	dev_warn(chip->dev, "hboost %u: no ADSP ACK in %d rounds (own client %d)\n",
 		 code, i, !!chip->pgclient);
@@ -268,25 +295,35 @@ static int cps8601_hboost_req(struct cps8601 *chip, u8 code)
 }
 
 /*
- * Vendor power-on (init_work_func after firmware check):
- *   sw_en high -> wait 2.5 s for the MCU to boot -> poll chip ID
- *   -> read fw version -> write protection thresholds
- *   -> sleep line high, one scan burst, enable IRQ.
+ * Line roles, from the stock cps_set_gpio_value() and cps_set_charge_allow():
+ *   sleep (GP_0, tlmm 106)     wake request, high = awake;
+ *   scan (GP_1, tlmm 56)       cps_set_led_on(), high = ping the coil;
+ *   sw_en (GP_2, tlmm 105)     MCU supply switch;
+ *   off_state (GP_3, tlmm 107) high = charging inhibited, low = allowed.
+ *
+ * Power-up is the stock one with a single change taken from the community
+ * port on the same board (TheMojoMan/oneplus-erhai-linux 32b8870c,
+ * oplus_cps8601.c): wake goes high before sw_en, because the MCU samples it
+ * when sw_en rises.  He measured 20/20 I2C answers with wake 20 ms ahead of
+ * sw_en against 14/20 with wake 200 ms behind; stock raises it 10 ms behind.
+ * Both then wait TX_WAKEUP_WAIT_MS before the first access.
  */
 static void cps8601_power_on(struct cps8601 *chip)
 {
-	/*
-	 * Vendor order (init_work_func +0x264): raise the boost rail and
-	 * the scan line first, then sw_en, settle 2.5 s for the MCU. The
-	 * stock DT calls this line "off_state" but the vendor drives it
-	 * high for the whole session: it is the boost enable that powers
-	 * the MCU, not an off request.
-	 */
-	gpiod_set_value(chip->off_state_gpiod, 1);
-	gpiod_set_value(chip->scan_gpiod, 1);
-	gpiod_set_value(chip->sleep_gpiod, 0);
+	gpiod_set_value(chip->sleep_gpiod, 1);
+	msleep(CPS8601_WAKE_LEAD_MS);
 	gpiod_set_value(chip->sw_en_gpiod, 1);
-	msleep(2500);
+	msleep(CPS8601_WAKE_WAIT_MS);
+}
+
+/* stock cps_wls_hardware_reset(): a sw_en power cycle restarts the MCU,
+ * which then boots the application from MTP */
+static void cps8601_hw_reset(struct cps8601 *chip)
+{
+	gpiod_set_value(chip->sw_en_gpiod, 0);
+	msleep(50);
+	gpiod_set_value(chip->sw_en_gpiod, 1);
+	msleep(50);
 }
 
 static void cps8601_power_off(struct cps8601 *chip)
@@ -297,7 +334,8 @@ static void cps8601_power_off(struct cps8601 *chip)
 	 * and only a real rail power cycle revives it, which the ADSP does
 	 * not grant on a warm re-request. Gate the control lines instead;
 	 * the MCU idles, and the next probe re-runs the default->attach
-	 * rail dance.
+	 * rail dance.  Stock init_fail order: sw_en off before the caller
+	 * drops the rail; the other lines go back to their probe state.
 	 */
 	gpiod_set_value(chip->sw_en_gpiod, 0);
 	gpiod_set_value(chip->sleep_gpiod, 0);
@@ -340,16 +378,12 @@ static int cps8601_q_cali(struct cps8601 *chip)
 	u16 flag = 0;
 	int i, ret;
 
-	/* Wake handshake: the vendor raises its GP_0 (sleep) line, but on
-	 * this board raising tlmm-106 kills the whole I2C bus (measured
-	 * twice, 2026-11-01).  The firmware-update path instead drives the
-	 * INT pin high for the session -- that handshake is proven to work
-	 * here (hundreds of bootloader writes landed through it), so use
-	 * the same one. */
-	ret = gpiod_direction_output(chip->int_gpiod, 1);
-	if (ret)
-		return ret;
-	msleep(50);
+	/* Stock wake handshake: GP_0 (the DT "sleep" line) high, then up to
+	 * TX_WAKEUP_WAIT_MS for the TX_WAKEUP interrupt, which is not armed
+	 * here (scan_store frees the IRQ first), so wait the full time.  The
+	 * INT line is the chip's output and is never driven. */
+	gpiod_set_value(chip->sleep_gpiod, 1);
+	msleep(CPS8601_WAKE_WAIT_MS);
 	/* vendor writes INT_EN = 0xffff in every irq pass */
 	cps8601_write16(chip, CPS8601_REG_IRQ_CLEAR, 0xffff);
 	cps8601_write16(chip, 0x05, 0xffff);
@@ -357,7 +391,7 @@ static int cps8601_q_cali(struct cps8601 *chip)
 	ret = regmap_write(chip->regmap, CPS8601_REG_Q_CALI_MODE,
 			   CPS8601_CALI_ENTER);
 	if (ret) {
-		gpiod_direction_input(chip->int_gpiod);
+		gpiod_set_value(chip->sleep_gpiod, 0);
 		return ret;
 	}
 
@@ -389,8 +423,8 @@ static int cps8601_q_cali(struct cps8601 *chip)
 			 "q-cali failed (res %u, flag %#x, times %u)\n",
 			 res, flag, cnt);
 
-	ret = gpiod_direction_input(chip->int_gpiod);
-	return ret ?: (res == 1 ? 0 : -EIO);
+	gpiod_set_value(chip->sleep_gpiod, 0);
+	return res == 1 ? 0 : -EIO;
 }
 
 static int cps8601_read16(struct cps8601 *chip, u16 reg, u16 *val)
@@ -704,80 +738,88 @@ static int cps8601_do_fw_update(struct cps8601 *chip, const u8 *fw,
 	return -EIO;
 }
 
-/*
- * Vendor entry point (fw_update_work_func head): fetch the image, compare
- * the header version against the running firmware and reflash on
- * mismatch.  Everything here is best-effort: a missing image or a failed
- * update just leaves the chip with its current firmware.
- */
-static void cps8601_fw_update_check(struct cps8601 *chip)
+/* The image is requested once per boot and kept for later power-ups. */
+static const struct firmware *cps8601_fw_image(struct cps8601 *chip)
 {
-	const struct firmware *fw = NULL;
 	char path[64];
-	u16 bin_ver, sys_ver = 0;
 	int ret = -ENOENT, tries;
 
-	/* init_work runs after resume too, but the app remains in MTP. */
-	if (chip->fw_checked)
-		return;
-	chip->fw_checked = true;
+	if (chip->fw_requested)
+		return chip->fw;
+	chip->fw_requested = true;
 
 	snprintf(path, sizeof(path), "wireless_pen/%u/cps8601_firmware.bin",
 		 fw_project_id);
-
 	/* the vendor requests the image five times: during early probe the
 	 * firmware usermode helper can lose the race */
 	for (tries = 0; tries < CPS8601_FW_RETRIES; tries++) {
-		release_firmware(fw);
-		ret = request_firmware(&fw, path, chip->dev);
+		ret = request_firmware(&chip->fw, path, chip->dev);
 		if (!ret)
 			break;
-		fw = NULL;
+		chip->fw = NULL;
 	}
 	if (ret) {
-		dev_info(chip->dev,
-			 "%s missing, keeping factory firmware\n", path);
-		return;
+		dev_info(chip->dev, "%s missing, cannot check the chip application\n",
+			 path);
+		return NULL;
 	}
+	if (chip->fw->size < CPS8601_FW_BIN_VER_OFF + 2) {
+		dev_warn(chip->dev, "%s too short (%zu)\n", path, chip->fw->size);
+		release_firmware(chip->fw);
+		chip->fw = NULL;
+	}
+	return chip->fw;
+}
 
-	if (fw->size < CPS8601_FW_BIN_VER_OFF + 2) {
-		dev_warn(chip->dev, "%s too short (%zu)\n", path, fw->size);
-		goto out;
-	}
+static void cps8601_release_fw(void *data)
+{
+	struct cps8601 *chip = data;
+
+	release_firmware(chip->fw);
+	chip->fw = NULL;
+}
+
+/*
+ * Stock cps_do_fw_update(), run with wake high after TX_WAKEUP_WAIT_MS:
+ * compare the image header version with what the application reports and
+ * reflash on any difference.  A silent application window counts as a
+ * difference, which is what brings a chip that only runs its ROM back to
+ * an application.  Failures are left to the chip ID read that follows.
+ */
+static void cps8601_fw_check(struct cps8601 *chip)
+{
+	const struct firmware *fw = cps8601_fw_image(chip);
+	u16 bin_ver, sys_ver = 0;
+	int ret;
+
+	if (!fw)
+		return;
 
 	/* image header: big-endian version at 0xc4..0xc5 (0x011e on the
 	 * shipped image); the MCU reports the same version as a
 	 * little-endian word at reg 0x02 */
 	bin_ver = (fw->data[CPS8601_FW_BIN_VER_OFF] << 8) |
 		  fw->data[CPS8601_FW_BIN_VER_OFF + 1];
-	cps8601_read16(chip, CPS8601_REG_FW_VER, &sys_ver);
-
-	/* vendor handshake: the INT pin is driven high while the update
-	 * session runs (cps_set_gpio_value(chip, 0, 1)); the stock module
-	 * then waits on a completion nothing ever signals, so just settle
-	 * briefly and move on */
-	gpiod_direction_output(chip->int_gpiod, 1);
-	msleep(50);
-
-	if (bin_ver == sys_ver) {
-		dev_info(chip->dev, "firmware 0x%04x matches %s\n", sys_ver, path);
-	} else {
-		dev_info(chip->dev, "fw update: chip 0x%04x, image 0x%04x\n",
-			 sys_ver, bin_ver);
-		mutex_lock(&chip->prog_lock);
-		ret = cps8601_do_fw_update(chip, fw->data, fw->size);
-		mutex_unlock(&chip->prog_lock);
-		if (ret)
-			dev_warn(chip->dev,
-				 "fw update failed (%d), keeping current firmware\n",
-				 ret);
-		else
-			dev_info(chip->dev, "fw update complete\n");
+	ret = cps8601_read16(chip, CPS8601_REG_FW_VER, &sys_ver);
+	if (!ret && bin_ver == sys_ver) {
+		dev_info_once(chip->dev, "firmware 0x%04x matches the image\n",
+			      sys_ver);
+		return;
 	}
 
-	gpiod_direction_input(chip->int_gpiod);
-out:
-	release_firmware(fw);
+	if (ret)
+		dev_info(chip->dev, "fw update: application silent (%d), image 0x%04x\n",
+			 ret, bin_ver);
+	else
+		dev_info(chip->dev, "fw update: chip 0x%04x, image 0x%04x\n",
+			 sys_ver, bin_ver);
+	mutex_lock(&chip->prog_lock);
+	ret = cps8601_do_fw_update(chip, fw->data, fw->size);
+	mutex_unlock(&chip->prog_lock);
+	if (ret)
+		dev_warn(chip->dev, "fw update failed (%d)\n", ret);
+	else
+		dev_info(chip->dev, "fw update complete\n");
 }
 
 /* ASK address encoding from TheMojoMan/oneplus-erhai-linux 110b27276c22,
@@ -910,125 +952,95 @@ static void cps8601_init_work(struct work_struct *work)
 	u16 id = 0;
 	int ret, tries;
 
-
 	guard(mutex)(&chip->io_lock);
+	if (READ_ONCE(chip->suspended) || READ_ONCE(chip->removing))
+		return;
 	/* power the coil rail through the ADSP before touching the MCU.
 	 * Vendor bring-up only raises the DEFAULT (7 V) code here — the
 	 * 10 V attach code is sent from the RX_ATTACH IRQ, once a pen is
 	 * actually detected.  The ACK-gated request mirrors the vendor's
 	 * 512 ms × ~60 retry loop. */
-	if (READ_ONCE(chip->suspended) || READ_ONCE(chip->removing))
-		return;
 	ret = cps8601_hboost_req(chip, CPS8601_HBOOST_DEFAULT_CODE);
 	if (ret) {
 		dev_warn(chip->dev, "hboost default failed: %d\n", ret);
 		return;
 	}
-	/* vendor: first I2C lands ~3.2 s after the rail ACK; the MCU needs
-	 * that much after rail-up before it decodes the bus */
-	msleep(1500);
+	/* stock set_boost_work_func: charging allowed once the rail is set */
+	gpiod_set_value(chip->off_state_gpiod, 0);
 
 	cps8601_power_on(chip);
 
-	for (tries = 0; tries < 10; tries++) {
+	/* Stock order: the firmware check precedes the chip ID, which lives
+	 * in the application window; then the MCU restarts into the
+	 * application and gets the full wake time again. */
+	cps8601_fw_check(chip);
+	cps8601_hw_reset(chip);
+	msleep(CPS8601_WAKE_WAIT_MS);
+
+	for (tries = 0; tries < CPS8601_ID_RETRIES; tries++) {
 		ret = cps8601_read16(chip, CPS8601_REG_CHIP_ID, &id);
 		if (!ret && id == CPS8601_CHIP_ID)
 			break;
 		msleep(100);
 	}
 	if (id != CPS8601_CHIP_ID) {
-		dev_warn(chip->dev,
-			 "chip id mismatch: %#x (ret %d), retry %u/3 in 15 s\n",
-			 id, ret, chip->init_retries + 1);
-		if (chip->init_retries++ < 3 && !(READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))) {
-			gpiod_set_value(chip->sw_en_gpiod, 0);
-			gpiod_set_value(chip->scan_gpiod, 0);
-			gpiod_set_value(chip->off_state_gpiod, 0);
-			schedule_delayed_work(&chip->ready_work,
-					      msecs_to_jiffies(15000));
-		}
-		goto out_nopm;
+		dev_warn(chip->dev, "chip id mismatch: %#x (ret %d)\n", id, ret);
+		goto fail;
 	}
 
-	/* Vendor behavior: reflash only when the image version differs; on
-	 * failure keep going with the firmware already running on the chip. */
-	cps8601_fw_update_check(chip);
-
 	ret = cps8601_read16(chip, CPS8601_REG_FW_VER, &chip->fw_version);
-	if (ret)
-		goto out_nopm;
-	ret = cps8601_write16(chip, CPS8601_REG_OCP_TH, chip->ocp_uv);
+	ret = ret ?: cps8601_write16(chip, CPS8601_REG_OCP_TH, chip->ocp_uv);
 	ret = ret ?: cps8601_write16(chip, CPS8601_REG_LVP_TH, chip->lvp_uv);
 	ret = ret ?: cps8601_write16(chip, CPS8601_REG_OVP_TH, chip->ovp_uv);
 	ret = ret ?: cps8601_write16(chip, CPS8601_REG_FOD_TH, chip->fod_uv);
 	if (ret)
-		goto out_nopm;
+		goto fail;
 
-	/* vendor raises the sleep line only after the thresholds are set */
-	gpiod_set_value(chip->sleep_gpiod, 1);
-
-	chip->ready = true;
-	dev_info(chip->dev, "CPS8601 ready, fw 0x%04x\n", chip->fw_version);
-
-	/* IRQ is armed only once the chip is up: the 2.5 s MCU boot window
-	 * would otherwise feed INT glitches into the handler before the
-	 * chip can answer, and the vendor driver registers it here too. */
+	/* Stock tail of init_work_func, in order: scan on (cps_set_led_on),
+	 * charging inhibited while the IRQ is set up, then allowed, wake
+	 * released and one sw_en power cycle into the running state. */
+	gpiod_set_value(chip->scan_gpiod, 1);
+	gpiod_set_value(chip->off_state_gpiod, 1);
 	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))
-		goto out_nopm;
+		goto fail;
 	ret = request_threaded_irq(chip->irq, NULL, cps8601_irq,
 				   IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 				   "cps8601", chip);
 	if (ret) {
 		dev_err(chip->dev, "irq request failed: %d\n", ret);
-		goto out_nopm;
+		goto fail;
 	}
 	chip->irq_armed = true;
-
-	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))
-		goto out_nopm;
-
-	/*
-	 * Vendor post-ready sequence (init_work_func +0x5a4..): drop the
-	 * boost line, then after 1.25 s release sw_en and pulse scan 0->1
-	 * with a 50 ms gap. Holding sw_en/boost high (as the bring-up v1
-	 * did) leaves the MCU in its setup state; only this handoff lets it
-	 * enter ping/TX mode.
-	 */
 	gpiod_set_value(chip->off_state_gpiod, 0);
-	schedule_delayed_work(&chip->ready_work, msecs_to_jiffies(1250));
+	gpiod_set_value(chip->sleep_gpiod, 0);
+	cps8601_hw_reset(chip);
 
+	chip->ready = true;
+	dev_info(chip->dev, "CPS8601 ready, fw 0x%04x\n", chip->fw_version);
 	return;
 
-out_nopm:
+fail:
 	chip->ready = false;
 	cps8601_power_off(chip);
 	cps8601_hboost_req(chip, 0);
+	/* the first power-on can race a slow-starting ADSP (hboost service
+	 * swallows early rail requests): re-run the whole sequence */
+	if (chip->init_retries < 3 &&
+	    !(READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))) {
+		chip->init_retries++;
+		dev_warn(chip->dev, "init failed, retry %u/3 in 15 s\n",
+			 chip->init_retries);
+		schedule_delayed_work(&chip->retry_work, msecs_to_jiffies(15000));
+	}
 }
 
-static void cps8601_ready_work(struct work_struct *work)
+static void cps8601_retry_work(struct work_struct *work)
 {
 	struct cps8601 *chip = container_of(work, struct cps8601,
-					    ready_work.work);
+					    retry_work.work);
 
-	guard(mutex)(&chip->io_lock);
-	if (!(READ_ONCE(chip->removing) || READ_ONCE(chip->suspended)) && !chip->ready) {
-		/* retry entry: the first power-on raced a slow-starting
-		 * ADSP (hboost service swallows early rail requests), so
-		 * re-run the whole rail + power-on + probe sequence */
+	if (!(READ_ONCE(chip->removing) || READ_ONCE(chip->suspended)))
 		schedule_work(&chip->init_work);
-		return;
-	}
-	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))
-		return;
-
-	/* vendor terminal state keeps sw_en HIGH (it gates the MCU supply);
-	 * dropping it here killed the bus right after "ready" and made every
-	 * later register write NAK (2026-11-01 endgame). */
-	gpiod_set_value(chip->scan_gpiod, 0);
-	msleep(50);
-	gpiod_set_value(chip->scan_gpiod, 1);
-	dev_info(chip->dev, "scan armed (vendor post-ready state)\n");
-
 }
 
 static ssize_t present_show(struct device *dev,
@@ -1210,9 +1222,9 @@ static int cps8601_quiesce(struct cps8601 *chip)
 	bool active;
 
 	WRITE_ONCE(chip->suspended, true);
-	cancel_delayed_work_sync(&chip->ready_work);
+	cancel_delayed_work_sync(&chip->retry_work);
 	cancel_work_sync(&chip->init_work);
-	cancel_delayed_work_sync(&chip->ready_work);
+	cancel_delayed_work_sync(&chip->retry_work);
 	cancel_work_sync(&chip->init_work);
 	guard(mutex)(&chip->io_lock);
 	if (chip->irq_armed) {
@@ -1305,6 +1317,10 @@ static int cps8601_probe(struct i2c_client *client)
 	    !chip->fod_uv || chip->fod_uv > U16_MAX)
 		return dev_err_probe(dev, -EINVAL, "invalid protection thresholds\n");
 
+	ret = devm_add_action_or_reset(dev, cps8601_release_fw, chip);
+	if (ret)
+		return ret;
+
 	chip->irq = gpiod_to_irq(chip->int_gpiod);
 	if (chip->irq < 0)
 		return dev_err_probe(dev, chip->irq, "no irq for int line\n");
@@ -1312,7 +1328,7 @@ static int cps8601_probe(struct i2c_client *client)
 	/* the IRQ itself is requested from init_work once the chip is ready */
 
 	INIT_WORK(&chip->init_work, cps8601_init_work);
-	INIT_DELAYED_WORK(&chip->ready_work, cps8601_ready_work);
+	INIT_DELAYED_WORK(&chip->retry_work, cps8601_retry_work);
 	INIT_WORK(&chip->attach_work, cps8601_attach_work);
 	init_completion(&chip->hboost_ack);
 

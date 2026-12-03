@@ -1634,9 +1634,8 @@
 /*
  * CPS8601 inductive pen charger (TX coil for the stylus). Five TLMM lines
  * from the stock dtbo fragment@80: int 172, sleep 106, scan 56,
- * off_state 107, sw_en 105. The chip carries factory firmware; the
- * optional SRAM update image (wireless_pen/0/cps8601_firmware.bin) is
- * not required for first bring-up.
+ * off_state 107, sw_en 105. The interrupt line carries the stock
+ * pull-up (wls_charge_int_active in oplus-chg-erhai-common.dtsi).
  */
 &i2c_hub_3 {
 	status = "okay";
@@ -1644,6 +1643,9 @@
 	cps8601: pen-charger@41 {
 		compatible = "oplus,wls-charger-cps8601";
 		reg = <0x41>;
+
+		pinctrl-0 = <&pen_charger_int_default>;
+		pinctrl-names = "default";
 
 		int-gpios = <&tlmm 172 GPIO_ACTIVE_HIGH>;
 		sleep-gpios = <&tlmm 106 GPIO_ACTIVE_HIGH>;
@@ -2130,6 +2132,13 @@
 
 	pps_cp_irq_default: pps-cp-irq-default-state {
 		pins = "gpio163";
+		function = "gpio";
+		bias-pull-up;
+		drive-strength = <2>;
+	};
+
+	pen_charger_int_default: pen-charger-int-default-state {
+		pins = "gpio172";
 		function = "gpio";
 		bias-pull-up;
 		drive-strength = <2>;
