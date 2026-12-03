@@ -135,7 +135,7 @@ static void _devm_pmic_glink_release_client(struct device *dev, void *res)
  * A notification for a client whose @dev may wake up the system, see
  * device_may_wakeup(), is a wakeup event, unless the wakeup filter of the
  * client rejects it. Notifications that arrive during system sleep reach @cb
- * once the system has resumed, only the latest one of identical notifications.
+ * once the system has resumed, in order and without merging identical ones.
  *
  * Return: the client, to be registered with pmic_glink_client_register(), or
  * an ERR_PTR() on failure.
@@ -189,6 +189,8 @@ void pmic_glink_client_neuter(struct pmic_glink_client *client)
 	/* The dispatch path reads these three fields under pg->client_lock,
 	 * so the teardown has to take the same lock or the two race. */
 	spin_lock_irqsave(&pg->client_lock, flags);
+	client->dev = NULL;
+	client->wakeup_filter = NULL;
 	client->cb = pmic_glink_noop_cb;
 	client->pdr_notify = pmic_glink_noop_pdr;
 	client->priv = NULL;
@@ -266,7 +268,8 @@ static bool pmic_glink_is_wakeup_event(struct pmic_glink *pg, const void *data, 
 	guard(spinlock_irqsave)(&pg->client_lock);
 
 	list_for_each_entry(client, &pg->clients, node) {
-		if (client->id != le32_to_cpu(hdr->owner) || !device_may_wakeup(client->dev))
+		if (client->id != le32_to_cpu(hdr->owner) || !client->dev ||
+		    !device_may_wakeup(client->dev))
 			continue;
 
 		if (!client->wakeup_filter || client->wakeup_filter(data, len, client->priv))
@@ -296,14 +299,10 @@ static void pmic_glink_add_notification(struct pmic_glink *pg, const void *data,
 
 	lockdep_assert_held(&pg->event_lock);
 
-	/* An identical notification brings nothing new, keep the latest one */
-	list_for_each_entry(event, &pg->events, node) {
-		if (event->len == len && !memcmp(event->data, data, len)) {
-			list_move_tail(&event->node, &pg->events);
-			return;
-		}
-	}
-
+	/*
+	 * Vendor charger notifications (Xiaomi MCA, OPLUS) can be ordered
+	 * commands, identical ones included, so keep every one in order.
+	 */
 	if (pg->num_notifications == PMIC_GLINK_MAX_NOTIFICATIONS) {
 		list_for_each_entry(event, &pg->events, node) {
 			if (event->len)
@@ -341,8 +340,13 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 
 	hdr = data;
 
-	/* The sender of a request is waiting for the response */
-	if (le32_to_cpu(hdr->type) == PMIC_GLINK_REQ_RESP) {
+	/*
+	 * The sender of a request is waiting for the response. Queue only
+	 * notifications: vendor firmware answers some requests with other
+	 * message types, and a client may wait for those from its own system
+	 * sleep callbacks, while the queue is frozen.
+	 */
+	if (le32_to_cpu(hdr->type) != PMIC_GLINK_NOTIFY) {
 		pmic_glink_dispatch(pg, data, len);
 		return 0;
 	}
