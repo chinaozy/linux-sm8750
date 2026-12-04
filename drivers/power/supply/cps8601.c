@@ -62,6 +62,7 @@
 #define CPS8601_REG_Q_CALI_MODE		0x15	/* 1B W, 0xAA enter / 0xFF exit */
 #define CPS8601_CALI_ENTER		0xAA
 #define CPS8601_CALI_EXIT		0xFF
+#define CPS8601_CMD_WAKE_FSK		BIT(5)	/* CTRL bit 5, RX_REMOVE wake FSK */
 #define CPS8601_CMD_START_Q_CALI	0x40	/* CTRL bit 6, vendor RMW */
 #define CPS8601_REG_RX_FRAME		0x40	/* 11B burst */
 
@@ -1148,25 +1149,16 @@ static ssize_t scan_store(struct device *dev,
 static DEVICE_ATTR_WO(scan);
 
 /*
- * Vendor FSK broadcast (cps_wls_send_fsk_packet with {0x1f, 0xac}, the
- * remove-path wake packet): the pen's BLE wakes and advertises for a
- * short window on receiving it over the coil link.  Userspace pairs
- * the pen inside that window.
+ * Vendor RX_REMOVE wake FSK (oplus_wireless_pen.ko cps_wls_irq_handler
+ * +0x48e8..0x4910): set BIT(5) in CTRL (reg 0x0b) so the pen's BLE wakes and
+ * advertises over the coil link.  The earlier 0x4b=0x1f / 0x4c=0xac / CTRL|0x10
+ * sequence came from module unload (cps_wls_chrg_remove +0xf84..0xfdc) and
+ * shuts the MCU down.
  */
 static int cps8601_send_wake_fsk(struct cps8601 *chip)
 {
-	unsigned int ctrl = 0;
-	int ret;
-
-	ret = regmap_write(chip->regmap, 0x4b, 0x1f);
-	if (ret)
-		return ret;
-	ret = regmap_write(chip->regmap, 0x4c, 0xac);
-	if (ret)
-		return ret;
-	regmap_read(chip->regmap, CPS8601_REG_CTRL, &ctrl);
-	return regmap_write(chip->regmap, CPS8601_REG_CTRL,
-			    ctrl | 0x10 /* TX_CMD_SEND_FSK */);
+	return regmap_write_bits(chip->regmap, CPS8601_REG_CTRL,
+				 CPS8601_CMD_WAKE_FSK, CPS8601_CMD_WAKE_FSK);
 }
 
 static ssize_t fsk_store(struct device *dev,
