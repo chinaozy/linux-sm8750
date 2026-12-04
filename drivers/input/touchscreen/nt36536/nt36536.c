@@ -725,6 +725,7 @@ static int32_t nvt_parse_dt(struct device *dev)
 
 	ts->pen_support = device_property_read_bool(dev, "novatek,pen-support");
 	ts->pen_scan = ts->pen_support;
+	ts->pen_type = NVT_PEN_TYPE_DEFAULT;
 	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
 
 	SWRST_N8_ADDR = trim_id_table[0].hwinfo->hw_regs->swrst_sif_addr;
@@ -1289,20 +1290,34 @@ static int nvt_ext_cmd(u8 sub_cmd)
 	return -ETIMEDOUT;
 }
 
+static const u8 nvt_pen_scan_cmds[] = {
+	0x10, 0x12, 0x13, 0x15, 0x18, 0x19,
+};
+
 /*
  * Downloaded firmware starts with scanning off. Restore the requested
  * setting after every firmware download. Called with ts->lock held.
  */
-static int nvt_set_pen_scan(bool enable)
+static int nvt_set_pen_scan(bool enable, u8 pen_type)
 {
+	u8 sub_cmd = NVT_EXT_PEN_SCAN_OFF;
 	int ret;
 
-	ret = nvt_ext_cmd(enable ? NVT_EXT_PEN_SCAN_ON : NVT_EXT_PEN_SCAN_OFF);
-	if (ret)
-		NVT_ERR("failed to turn pen scan %s: %d\n",
-			enable ? "on" : "off", ret);
-	else
-		NVT_LOG("pen scan %s\n", enable ? "on" : "off");
+	if (enable)
+		sub_cmd = nvt_pen_scan_cmds[pen_type - 1];
+
+	ret = nvt_ext_cmd(sub_cmd);
+	if (ret) {
+		if (enable)
+			NVT_ERR("failed to turn pen scan on (type %u, cmd 0x%02x): %d\n",
+				pen_type, sub_cmd, ret);
+		else
+			NVT_ERR("failed to turn pen scan off: %d\n", ret);
+	} else if (enable) {
+		NVT_LOG("pen scan on (type %u, cmd 0x%02x)\n", pen_type, sub_cmd);
+	} else {
+		NVT_LOG("pen scan off\n");
+	}
 
 	return ret;
 }
@@ -1310,7 +1325,7 @@ static int nvt_set_pen_scan(bool enable)
 static void nvt_restore_pen_scan(void)
 {
 	if (ts->pen_input_dev && ts->pen_scan)
-		nvt_set_pen_scan(true);
+		nvt_set_pen_scan(true, ts->pen_type);
 }
 
 static ssize_t pen_scan_show(struct device *dev,
@@ -1336,7 +1351,7 @@ static ssize_t pen_scan_store(struct device *dev,
 	mutex_lock(&ts_core->lock);
 	/* touch_awake only changes under ts->lock */
 	if (enable != ts_core->pen_scan && READ_ONCE(ts_core->touch_awake))
-		ret = nvt_set_pen_scan(enable);
+		ret = nvt_set_pen_scan(enable, ts_core->pen_type);
 	if (!ret)
 		WRITE_ONCE(ts_core->pen_scan, enable);
 	mutex_unlock(&ts_core->lock);
@@ -1345,8 +1360,45 @@ static ssize_t pen_scan_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(pen_scan);
 
+static ssize_t pen_type_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(ts_core->pen_type));
+}
+
+static ssize_t pen_type_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct nvt_ts_data *ts_core = dev_get_drvdata(dev);
+	u8 type;
+	int ret;
+
+	ret = kstrtou8(buf, 10, &type);
+	if (ret)
+		return ret;
+	if (type < 1 || type > ARRAY_SIZE(nvt_pen_scan_cmds))
+		return -EINVAL;
+
+	mutex_lock(&ts_core->lock);
+	/* pen_scan and pen_type only change under ts->lock */
+	if (type != ts_core->pen_type) {
+		if (ts_core->pen_scan && READ_ONCE(ts_core->touch_awake))
+			ret = nvt_set_pen_scan(true, type);
+		if (!ret)
+			WRITE_ONCE(ts_core->pen_type, type);
+	}
+	mutex_unlock(&ts_core->lock);
+
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(pen_type);
+
 static struct attribute *nvt_ts_attrs[] = {
 	&dev_attr_pen_scan.attr,
+	&dev_attr_pen_type.attr,
 	NULL
 };
 

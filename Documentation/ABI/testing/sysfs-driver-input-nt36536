@@ -15,3 +15,32 @@ Description:
 		Access: Read, Write
 
 		Valid values: Boolean
+
+What:		/sys/bus/spi/devices/spi<bus>.<cs>/pen_type
+Date:		December 2026
+KernelVersion:	7.4
+Contact:	linux-input@vger.kernel.org
+Description:
+		Reading returns the configured stylus protocol type for the
+		NT36536 touchscreen controller (1..6, default 1).  Writing an
+		integer from 1 to 6 selects the extended host command (0x7F)
+		sub-command used when pen scanning is enabled:
+		  1 -> 0x10
+		  2 -> 0x12
+		  3 -> 0x13
+		  4 -> 0x15
+		  5 -> 0x18
+		  6 -> 0x19
+
+		When pen_scan is enabled and the controller is awake, writing a
+		new type issues the updated 0x7F sub-command immediately;
+		when pen_scan is disabled or the controller is asleep, the
+		selected type is stored and applied when pen_scan is next
+		enabled or restored after panel firmware reload.
+
+		The attribute only exists when the devicetree declares
+		novatek,pen-support.
+
+		Access: Read, Write
+
+		Valid values: 1-6

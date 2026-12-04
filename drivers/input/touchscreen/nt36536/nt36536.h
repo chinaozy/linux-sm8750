@@ -170,6 +170,8 @@ struct nvt_ts_data {
 	bool pen_input_dev_enable;
 	/* pen scanning requested through sysfs; protected by lock */
 	bool pen_scan;
+	/* pen protocol type (1..6) selected through sysfs; protected by lock */
+	u8 pen_type;
 	int8_t pen_phys[32];
 	struct workqueue_struct *event_wq;
 	struct work_struct resume_work;
@@ -197,11 +199,13 @@ typedef enum {
 
 /*
  * Extended host command and the pen scan sub-commands of the vendor module
- * (EVENTBUFFER_EXT_CMD, EVENTBUFFER_EXT_PEN_MODE_ON/OFF).
+ * (EVENTBUFFER_EXT_CMD, EVENTBUFFER_EXT_PEN_MODE_OFF;
+ * oplus_bsp_tp_nt36536_noflash.ko nvt_enable_pen_mode selects sub-commands for
+ * stylus types 1..6, defaulting to Type 1 0x10).
  */
 #define NVT_CMD_EXT		0x7F
-#define NVT_EXT_PEN_SCAN_ON	0x10
 #define NVT_EXT_PEN_SCAN_OFF	0x11
+#define NVT_PEN_TYPE_DEFAULT	1
 
 //---SPI READ/WRITE---
 #define SPI_WRITE_MASK(a)	(a | 0x80)
