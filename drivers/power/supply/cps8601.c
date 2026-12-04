@@ -57,7 +57,7 @@
 #define CPS8601_REG_FOD_TH			0x2f	/* 2B W, DT fod */
 #define CPS8601_REG_TX_VOLTAGE		0x34	/* 2B R */
 #define CPS8601_REG_TX_CURRENT		0x38	/* 2B R */
-#define CPS8601_REG_CHG_STATUS		0x3e	/* 1B R */
+#define CPS8601_REG_CHG_STATUS		0x3e	/* 2B R */
 #define CPS8601_REG_Q_CALI_RES		0x13	/* 1B R, 1 = calibrated ok */
 #define CPS8601_REG_Q_CALI_MODE		0x15	/* 1B W, 0xAA enter / 0xFF exit */
 #define CPS8601_CALI_ENTER		0xAA
@@ -180,6 +180,7 @@ struct cps8601 {
 	struct notifier_block pm_nb;
 	bool suspended;
 	bool hboost_active;
+	bool ept_fault;
 	struct completion	hboost_ack;
 	u32			hboost_ret;
 	struct pmic_glink_client *pgclient;
@@ -910,6 +911,8 @@ static void cps8601_attach_work(struct work_struct *work)
 	}
 }
 
+static int cps8601_send_wake_fsk(struct cps8601 *chip);
+
 static irqreturn_t cps8601_irq(int irq, void *data)
 {
 	struct cps8601 *chip = data;
@@ -930,6 +933,7 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 	if (active & CPS8601_IRQ_RX_ATTACH) {
 		u16 width = 0;
 
+		chip->ept_fault = false;
 		gpiod_set_value(chip->off_state_gpiod, 0);
 		cps8601_read16(chip, CPS8601_REG_PING_WIDTH, &width);
 		WRITE_ONCE(chip->pen_soc, -1);
@@ -942,19 +946,49 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 	if (active & CPS8601_IRQ_RX_FRAME)
 		cps8601_handle_rx_frame(chip);
 	if (active & CPS8601_IRQ_CHG_STATE) {
-		unsigned int chg = 0;
+		u16 chg = 0;
+		int err;
 
-		regmap_read(chip->regmap, CPS8601_REG_CHG_STATUS, &chg);
-		if (chg & CPS8601_CHG_ERR_MASK)
-			dev_warn(chip->dev, "charge anomaly, status %#x\n", chg);
-		else
-			dev_dbg(chip->dev, "charge status %#x\n", chg);
+		err = cps8601_read16(chip, CPS8601_REG_CHG_STATUS, &chg);
+		if (err) {
+			dev_warn_ratelimited(chip->dev,
+					     "failed to read charge status: %d\n",
+					     err);
+		} else if (chg & CPS8601_CHG_ERR_MASK) {
+			if (READ_ONCE(chip->present)) {
+				gpiod_set_value(chip->off_state_gpiod, 1);
+				gpiod_set_value(chip->scan_gpiod, 1);
+				if (!chip->ept_fault) {
+					chip->ept_fault = true;
+					dev_warn_ratelimited(chip->dev,
+							     "charge anomaly, status %#06x\n",
+							     chg);
+				}
+			} else {
+				dev_dbg(chip->dev,
+					"idle EPT while detached, status %#06x\n",
+					chg);
+			}
+		} else {
+			dev_dbg(chip->dev, "charge status %#06x\n", chg);
+		}
 	}
 	if (active & CPS8601_IRQ_RX_DETACH) {
+		bool had_ept = chip->ept_fault;
+
+		chip->ept_fault = false;
 		WRITE_ONCE(chip->present, false);
 		WRITE_ONCE(chip->pen_soc, -1);
 		cps8601_forget_pen(chip);
 		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
+		if (had_ept) {
+			int err = cps8601_send_wake_fsk(chip);
+
+			if (err)
+				dev_warn_ratelimited(chip->dev,
+						     "wake FSK failed: %d\n",
+						     err);
+		}
 		gpiod_set_value(chip->off_state_gpiod, 0);
 		gpiod_set_value(chip->scan_gpiod, 1);
 		schedule_work(&chip->attach_work);
@@ -1248,6 +1282,7 @@ static int cps8601_quiesce(struct cps8601 *chip)
 	cps8601_power_off(chip);
 	chip->ready = false;
 	WRITE_ONCE(chip->present, false);
+	chip->ept_fault = false;
 	WRITE_ONCE(chip->pen_soc, -1);
 	if (cps8601_forget_pen(chip))
 		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
