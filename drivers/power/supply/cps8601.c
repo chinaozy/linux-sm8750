@@ -879,11 +879,20 @@ static void cps8601_handle_rx_frame(struct cps8601 *chip)
 	}
 
 	if (frame[0] == 0x28 && frame[1] == 0x17) {
-		chip->pen_soc = frame[2];
-		if (chip->pen_soc >= 100)
-			dev_info(chip->dev, "pen full\n");
-		else
-			dev_info(chip->dev, "pen soc %d%%\n", chip->pen_soc);
+		int prev_soc;
+		int soc = frame[2];
+
+		if (!READ_ONCE(chip->present))
+			return;
+		prev_soc = READ_ONCE(chip->pen_soc);
+		WRITE_ONCE(chip->pen_soc, soc);
+		if (soc >= 100) {
+			gpiod_set_value(chip->off_state_gpiod, 1);
+			if (prev_soc < 100)
+				dev_info(chip->dev, "pen full\n");
+		} else if (soc != prev_soc) {
+			dev_info(chip->dev, "pen soc %d%%\n", soc);
+		}
 	} else if (frame[0] == 0x48) {
 		cps8601_pen_address(chip, frame);
 	}
