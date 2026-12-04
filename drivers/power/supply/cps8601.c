@@ -269,6 +269,9 @@ static int cps8601_hboost_req(struct cps8601 *chip, u8 code)
 	for (i = 0; i < (code ? 60 : 1); i++) {
 		if (code && (READ_ONCE(chip->suspended) || READ_ONCE(chip->removing)))
 			return -ESHUTDOWN;
+		if ((code == CPS8601_HBOOST_ATTACH_CODE && !READ_ONCE(chip->present)) ||
+		    (code == CPS8601_HBOOST_DEFAULT_CODE && READ_ONCE(chip->present)))
+			return -ECANCELED;
 		reinit_completion(&chip->hboost_ack);
 		ret = pmic_glink_send(chip->pgclient, (void *)&msg, sizeof(msg));
 		if (ret && ret != -ECONNRESET)
@@ -827,12 +830,11 @@ static void cps8601_fw_check(struct cps8601 *chip)
  * drivers/power/supply/oplus_cps8601.c (Oplus, GPL-2.0-only).
  * The check frame and both address fragments belong to one docking.
  */
-static void cps8601_forget_pen(struct cps8601 *chip)
+static bool cps8601_forget_pen(struct cps8601 *chip)
 {
 	chip->frame_addr = 0;
 	chip->have_check = false;
-	if (xchg(&chip->pen_addr, 0))
-		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
+	return !!xchg(&chip->pen_addr, 0);
 }
 
 static void cps8601_pen_address(struct cps8601 *chip, const u8 *frame)
@@ -855,7 +857,8 @@ static void cps8601_pen_address(struct cps8601 *chip, const u8 *frame)
 		return;
 	}
 	addr = chip->frame_addr;
-	if (chip->present && addr && addr != GENMASK_ULL(47, 0) && chip->have_check &&
+	if (READ_ONCE(chip->present) && addr && addr != GENMASK_ULL(47, 0) &&
+	    chip->have_check &&
 	    (((addr >> 24) ^ addr) & 0xffffff) == chip->frame_check &&
 	    xchg(&chip->pen_addr, addr) != addr)
 		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
@@ -885,15 +888,26 @@ static void cps8601_handle_rx_frame(struct cps8601 *chip)
 	}
 }
 
-/* RX_ATTACH runs in hard/atomic context but the 10 V rail request sleeps
- * (ACK-gated glink round-trip) — vendor sends code 160 only from the attach
- * event, never during init. */
+/*
+ * RX_ATTACH/DETACH transitions set the coil rail via a sleepable GLINK
+ * round-trip: use 10 V while attached and 7 V once detached (stock 0x4794 /
+ * 0x4870).
+ */
 static void cps8601_attach_work(struct work_struct *work)
 {
 	struct cps8601 *chip = container_of(work, struct cps8601, attach_work);
+	u8 code = READ_ONCE(chip->present) ?
+		  CPS8601_HBOOST_ATTACH_CODE : CPS8601_HBOOST_DEFAULT_CODE;
 
-	if (!READ_ONCE(chip->suspended) && !READ_ONCE(chip->removing))
-		cps8601_hboost_req(chip, CPS8601_HBOOST_ATTACH_CODE);
+	if (!READ_ONCE(chip->suspended) && !READ_ONCE(chip->removing)) {
+		int ret = cps8601_hboost_req(chip, code);
+
+		if (ret && ret != -ESHUTDOWN && ret != -ECANCELED &&
+		    ret != -ETIMEDOUT && ret != -ENODEV)
+			dev_warn_ratelimited(chip->dev,
+					     "hboost %u failed: %d\n",
+					     code, ret);
+	}
 }
 
 static irqreturn_t cps8601_irq(int irq, void *data)
@@ -916,17 +930,14 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 	if (active & CPS8601_IRQ_RX_ATTACH) {
 		u16 width = 0;
 
+		gpiod_set_value(chip->off_state_gpiod, 0);
 		cps8601_read16(chip, CPS8601_REG_PING_WIDTH, &width);
+		WRITE_ONCE(chip->pen_soc, -1);
+		WRITE_ONCE(chip->present, true);
 		cps8601_forget_pen(chip);
-		chip->present = true;
+		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
 		schedule_work(&chip->attach_work);
 		dev_info(chip->dev, "pen attached (ping width %d)\n", width);
-	}
-	if (active & CPS8601_IRQ_RX_DETACH) {
-		chip->present = false;
-		cps8601_forget_pen(chip);
-		chip->pen_soc = -1;
-		dev_info(chip->dev, "pen removed\n");
 	}
 	if (active & CPS8601_IRQ_RX_FRAME)
 		cps8601_handle_rx_frame(chip);
@@ -938,6 +949,16 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 			dev_warn(chip->dev, "charge anomaly, status %#x\n", chg);
 		else
 			dev_dbg(chip->dev, "charge status %#x\n", chg);
+	}
+	if (active & CPS8601_IRQ_RX_DETACH) {
+		WRITE_ONCE(chip->present, false);
+		WRITE_ONCE(chip->pen_soc, -1);
+		cps8601_forget_pen(chip);
+		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
+		gpiod_set_value(chip->off_state_gpiod, 0);
+		gpiod_set_value(chip->scan_gpiod, 1);
+		schedule_work(&chip->attach_work);
+		dev_info(chip->dev, "pen removed\n");
 	}
 	if (active & CPS8601_IRQ_PING_OK)
 		dev_dbg(chip->dev, "ping detected\n");
@@ -1049,7 +1070,7 @@ static ssize_t present_show(struct device *dev,
 {
 	struct cps8601 *chip = i2c_get_clientdata(to_i2c_client(dev));
 
-	return sysfs_emit(buf, "%d\n", chip->present);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->present));
 }
 static DEVICE_ATTR_RO(present);
 
@@ -1069,7 +1090,7 @@ static ssize_t pen_soc_show(struct device *dev,
 {
 	struct cps8601 *chip = i2c_get_clientdata(to_i2c_client(dev));
 
-	return sysfs_emit(buf, "%d\n", chip->pen_soc);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->pen_soc));
 }
 static DEVICE_ATTR_RO(pen_soc);
 
@@ -1226,9 +1247,10 @@ static int cps8601_quiesce(struct cps8601 *chip)
 	cancel_work_sync(&chip->attach_work);
 	cps8601_power_off(chip);
 	chip->ready = false;
-	chip->present = false;
-	cps8601_forget_pen(chip);
-	chip->pen_soc = -1;
+	WRITE_ONCE(chip->present, false);
+	WRITE_ONCE(chip->pen_soc, -1);
+	if (cps8601_forget_pen(chip))
+		kobject_uevent(&chip->dev->kobj, KOBJ_CHANGE);
 	active = chip->hboost_active;
 	ret = cps8601_hboost_req(chip, 0);
 	/* An unavailable optional charger must not prevent system sleep. */
